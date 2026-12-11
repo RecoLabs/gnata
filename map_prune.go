@@ -24,6 +24,7 @@ type rootKeyCache struct {
 type rootKeySet struct {
 	env      *evaluator.Environment
 	keys     []string
+	trie     evaluator.ReadTrie // the paths read, for converting Go input
 	complete bool
 }
 
@@ -31,6 +32,13 @@ type rootKeySet struct {
 // (nil for the builtins), from ReferencedPathsIn: evaluating e against its
 // input pruned to those keys gives the same result when complete is true.
 func (e *Expression) rootKeysIn(env *evaluator.Environment) (keys []string, complete bool) {
+	set := e.readSetIn(env)
+	return set.keys, set.complete
+}
+
+// readSetIn returns the top-level keys and the paths e reads in env (nil
+// for the builtins), from ReferencedPathsIn, computed once per env.
+func (e *Expression) readSetIn(env *evaluator.Environment) *rootKeySet {
 	var slot *atomic.Pointer[rootKeySet]
 	if e.rootKeys != nil {
 		slot = &e.rootKeys.custom
@@ -38,7 +46,7 @@ func (e *Expression) rootKeysIn(env *evaluator.Environment) (keys []string, comp
 			slot = &e.rootKeys.builtin
 		}
 		if cached := slot.Load(); cached != nil && cached.env == env {
-			return cached.keys, cached.complete
+			return cached
 		}
 	}
 	lookup := env
@@ -46,20 +54,21 @@ func (e *Expression) rootKeysIn(env *evaluator.Environment) (keys []string, comp
 		lookup = builtinEnv
 	}
 	paths, complete := parser.ReferencedPaths(e.ast, readsContextIn(lookup))
-	keys = make([]string, 0, len(paths))
+	set := &rootKeySet{env: env, keys: make([]string, 0, len(paths)), complete: complete}
 	for _, path := range paths {
 		if len(path) == 0 {
-			complete = false
+			set.complete = false
 			break
 		}
-		if !slices.Contains(keys, path[0]) {
-			keys = append(keys, path[0])
+		if !slices.Contains(set.keys, path[0]) {
+			set.keys = append(set.keys, path[0])
 		}
+		set.trie = set.trie.Add(path)
 	}
 	if slot != nil {
-		slot.Store(&rootKeySet{env: env, keys: keys, complete: complete})
+		slot.Store(set)
 	}
-	return keys, complete
+	return set
 }
 
 // decodeMapFor decodes the keys of mapData that expressions[i] for each i in
@@ -96,4 +105,30 @@ func decodeMapFor(
 		needed[key] = mapData[key]
 	}
 	return evaluator.DecodeRawMap(needed)
+}
+
+// convertGoFor returns data, a caller's Go value, in the shapes the
+// evaluator reads (see Expression.Eval) for evaluating expressions[i] for
+// each i in indices. When every expression names the paths it reads, only
+// the values along them are converted and walked, so a large value under a
+// field no expression reads costs nothing.
+func convertGoFor(data any, expressions []*Expression, indices []int, env *evaluator.Environment) any {
+	for _, idx := range indices {
+		if idx < 0 || idx >= len(expressions) || expressions[idx] == nil {
+			continue
+		}
+		if set := expressions[idx].readSetIn(env); !set.complete {
+			out, _ := evaluator.ConvertGoInput(data)
+			return out
+		}
+	}
+	// Each pass converts what one expression reads; what an earlier pass
+	// converted is already in shape, so a later one leaves it as it is.
+	for _, idx := range indices {
+		if idx < 0 || idx >= len(expressions) || expressions[idx] == nil {
+			continue
+		}
+		data, _ = evaluator.ConvertGoInputAlong(data, expressions[idx].readSetIn(env).trie)
+	}
+	return data
 }
