@@ -242,8 +242,9 @@ func (se *StreamEvaluator) EvalMany(
 }
 
 // EvalManyWithVars is like EvalMany but injects extra $-variable bindings into
-// the full-eval environment. Fast-path expressions are unaffected (they never
-// reference $-variables, so the fast-path result is independent of vars).
+// the full-eval environment, read as Expression.Eval reads Go values.
+// Fast-path expressions are unaffected (they never reference $-variables, so
+// the fast-path result is independent of vars).
 //
 // Pass nil or empty vars to get exactly EvalMany behaviour at zero extra cost.
 func (se *StreamEvaluator) EvalManyWithVars(
@@ -275,6 +276,7 @@ func (se *StreamEvaluator) EvalMap(
 // EvalPreparsed evaluates the specified expressions against an already-decoded
 // JSON-like Go value (for example map[string]any or []any).
 //   - data: pre-parsed input value. Skips the JSON decoding step used by EvalMany.
+//     Other Go types are read as their JSON, as Expression.Eval reads them.
 //   - schemaKey: external key identifying the event schema. On first encounter, builds
 //     and caches a GroupPlan. Subsequent calls are lock-free. Pass "" to disable caching.
 //   - exprIndices: which compiled expressions to evaluate.
@@ -363,6 +365,7 @@ type evalBatch struct {
 	parsedErr      error
 	parseAttempted bool
 	vars           map[string]any
+	converted      bool // parsed and vars are in the evaluator's shapes
 	// expressions and exprIndices are the batch's, so a map input is decoded
 	// once, pruned to the keys the batch reads.
 	expressions []*Expression
@@ -461,20 +464,20 @@ func (b *evalBatch) fullEval(ctx context.Context, idx int, expr *Expression, sta
 	if b.parsedErr != nil {
 		return nil, b.parsedErr
 	}
-	var result any
-	var err error
-	switch {
-	case len(b.vars) > 0:
-		parent := b.se.customEnv
-		if parent == nil {
-			parent = builtinEnv
+	if !b.converted {
+		// Once per batch: EvalPreparsed's data and the vars are the
+		// caller's Go values (see Expression.Eval).
+		b.converted = true
+		if b.data == nil && b.mapData == nil {
+			b.parsed = convertGoFor(b.parsed, b.expressions, b.exprIndices, b.se.customEnv)
 		}
-		result, err = expr.evalCore(ctx, b.parsed, parent, b.vars)
-	case b.se.customEnv != nil:
-		result, err = expr.EvalWithCustomFuncs(ctx, b.parsed, b.se.customEnv)
-	default:
-		result, err = expr.Eval(ctx, b.parsed)
+		b.vars = evaluator.ConvertGoVars(b.vars)
 	}
+	parent := b.se.customEnv
+	if parent == nil {
+		parent = builtinEnv
+	}
+	result, err := expr.evalCore(ctx, b.parsed, parent, b.vars)
 	if b.se.metrics != nil {
 		b.se.metrics.OnEval(idx, false, time.Since(start), err)
 	}

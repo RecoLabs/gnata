@@ -95,6 +95,8 @@ expr, err := gnata.Compile(`$sum(orders.amount)`)
 result, err := expr.Eval(ctx, data) // data is map[string]any
 ```
 
+Values are read as their JSON, so the result is what `EvalBytes` gives on `json.Marshal(data)`. Typed slices and maps (`[]map[string]any`, `[]string`, `map[string]string`), integers, pointers, structs and `json.Marshaler` values such as `time.Time` all work, in the data and in variables passed to the `*WithVars` methods. Integers arrive as `json.Number`, as `EvalBytes` decodes them. When an expression names every field it reads (see `ReferencedPaths`), only the values along those paths are converted, so a large value under a field the expression never reads costs nothing. `data` is never modified. Values with no JSON form, such as functions and channels, pass through unchanged.
+
 ### Tier 2 — `EvalBytes(context.Context, json.RawMessage)`
 
 Evaluate directly against raw JSON bytes. For fast-path-eligible expressions, fields are extracted via GJSON with zero-copy — the entire document is never materialized.
