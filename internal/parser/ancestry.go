@@ -273,16 +273,15 @@ func pathSlots(node *Node) []*Slot {
 // this expression rather than an operand. The order can differ from
 // jsonata-js's, which nameSharedLabels makes invisible.
 func concatSlots(nodes ...*Node) []*Slot {
-	longest, length := -1, 0
+	longest, slots := -1, []*Slot(nil)
 	for i, node := range nodes {
-		if n := len(exprSlots(node)); n > length {
-			longest, length = i, n
+		if s := exprSlots(node); len(s) > len(slots) {
+			longest, slots = i, s
 		}
 	}
 	if longest < 0 {
 		return nil
 	}
-	slots := exprSlots(nodes[longest])
 	for i, node := range nodes {
 		if i != longest {
 			slots = append(slots, exprSlots(node)...)
