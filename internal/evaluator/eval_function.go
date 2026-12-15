@@ -9,7 +9,13 @@ import (
 )
 
 func evalFunction(node *parser.Node, input any, env *Environment) (any, error) {
-	result, err := evalFunctionSequence(node, input, env)
+	return evalFunctionRead(node, input, env, readWhole)
+}
+
+// evalFunctionRead is evalFunction with the result of a custom function
+// read as far as read says (see evalFunctionSequence).
+func evalFunctionRead(node *parser.Node, input any, env *Environment, read argRead) (any, error) {
+	result, err := evalFunctionSequence(node, input, env, read)
 	if err != nil {
 		return nil, err
 	}
@@ -18,13 +24,16 @@ func evalFunction(node *parser.Node, input any, env *Environment) (any, error) {
 
 // evalFunctionSequence calls the function node without collapsing a
 // *Sequence result, so a predicate on the call ($filter(...)[0]) sees the
-// sequence's items, matching jsonata-js.
-func evalFunctionSequence(node *parser.Node, input any, env *Environment) (any, error) {
+// sequence's items, matching jsonata-js. resultRead is how far the caller
+// reads the result: when not at every depth, a custom function's result is
+// left as readTop returns it (see ReadGoResult).
+func evalFunctionSequence(node *parser.Node, input any, env *Environment, resultRead argRead) (any, error) {
 	fn, err := evalCallee(node.Procedure(), input, env)
 	if err != nil {
 		return nil, err
 	}
 
+	read := argReadOf(fn, env)
 	args := make([]any, 0, len(node.Arguments()))
 	var shape argShape
 	// plain marks the arguments a lambda binds as plain arrays (see
@@ -42,15 +51,15 @@ func evalFunctionSequence(node *parser.Node, input any, env *Environment) (any, 
 		var val any
 		if i == 0 || lambdaCall && i < maxPlainArgs {
 			var valShape argShape
-			val, valShape, err = evalShapedArg(argNode, input, env)
+			val, valShape, err = evalShapedArg(argNode, input, env, read)
 			if i == 0 {
 				shape = valShape
 			}
 			if lambdaCall && err == nil && multiItemArray(val) {
-				plain = plain.with(i, val, valShape)
+				plain = plain.with(i, val, valShape, env)
 			}
 		} else {
-			val, err = Eval(argNode, input, env)
+			val, err = evalNamed(argNode, input, env, read)
 		}
 		if err != nil {
 			return nil, err
@@ -91,7 +100,7 @@ func evalFunctionSequence(node *parser.Node, input any, env *Environment) (any, 
 		}
 		if node.TailContext() {
 			if len(args) > 0 {
-				plain = plain.with(0, args[0], shape)
+				plain = plain.with(0, args[0], shape, env)
 			}
 			return &TailCall{Fn: fn, Args: args, Focus: callFocus, Plain: plain}, nil
 		}
@@ -101,13 +110,58 @@ func evalFunctionSequence(node *parser.Node, input any, env *Environment) (any, 
 	if wrapped {
 		result, err = invokeFunction(target, args, plain, Null, env, true)
 	} else {
-		result, err = invokeFunction(fn, args, plain, callFocus, env, true)
+		result, err = invokeRead(fn, args, plain, callFocus, env, resultRead)
 	}
 	// A lambda's ArgShaped result is its tail call's, shaped there.
-	if seq, ok := result.(*Sequence); ok && seq.ArgShaped && !lambdaCall && !shape.sequence() {
+	if seq, ok := result.(*Sequence); ok && seq.ArgShaped && !lambdaCall && !shape.sequence(env) {
 		return slices.Clip(seq.Values), err
 	}
 	return result, err
+}
+
+// invokeRead calls fn as invokeFunction does, marking the call of a custom
+// function, or of a builtin that returns items of an argument (see
+// SignedBuiltin.UnreadResult), when its result is read only as readTop
+// reads it. The mark is set here, once the arguments are evaluated, so
+// that a function called for one of them does not take it for its own.
+func invokeRead(fn any, args []any, plain plainArgs, focus any, env *Environment, resultRead argRead) (any, error) {
+	if !marksUnreadResult(fn, resultRead) {
+		return invokeFunction(fn, args, plain, focus, env, true)
+	}
+	counter := env.callCounter()
+	counter.flags |= unreadResult
+	result, err := invokeFunction(fn, args, plain, focus, env, true)
+	counter.flags &^= unreadResult
+	return result, err
+}
+
+// marksUnreadResult reports whether a call to fn, its result read as far
+// as resultRead says, is marked as one whose result is not read at every
+// depth. A builtin's items go on to a next step or to a function that
+// looks at their shape; a custom function's result goes to another custom
+// function as well.
+func marksUnreadResult(fn any, resultRead argRead) bool {
+	switch f := fn.(type) {
+	case EnvAwareBuiltin:
+		return resultRead != readWhole
+	case *SignedBuiltin:
+		return f.UnreadResult && resultRead == readShape
+	}
+	return false
+}
+
+// evalShapedPath is evalShapedArg for a path.
+func evalShapedPath(node *parser.Node, input any, env *Environment, read argRead) (any, argShape, error) {
+	v, lastIn, stop, ok := plainPath(node, input, env, read)
+	if ok {
+		return v, argShape{last: node.Steps()[len(node.Steps())-1], lastIn: lastIn}, nil
+	}
+	if pathHasTupleStep(node.Steps()) {
+		v, err := Eval(node, input, env)
+		return v, argShape{}, err
+	}
+	v, lastIn, err := evalPathNamed(node, input, env, read, stop)
+	return v, argShape{last: node.Steps()[len(node.Steps())-1], lastIn: lastIn}, err
 }
 
 // evalCallee evaluates a call's procedure, nil for none.
@@ -150,8 +204,8 @@ const maxPlainArgs = 64
 
 // with returns p marking argument i, val of shape valShape, when it is a
 // plain array of two or more items.
-func (p plainArgs) with(i int, val any, valShape argShape) plainArgs {
-	if multiItemArray(val) && !valShape.sequence() {
+func (p plainArgs) with(i int, val any, valShape argShape, env *Environment) plainArgs {
+	if multiItemArray(val) && !valShape.sequence(env) {
 		return p | 1<<i
 	}
 	return p
@@ -176,12 +230,12 @@ type argShape struct {
 	env    *Environment // the scope a variable in last is read from
 }
 
-func (a argShape) sequence() bool {
+func (a argShape) sequence(env *Environment) bool {
 	switch {
 	case a.env != nil:
 		return !a.env.boundPlainArray(a.last.Value)
 	case a.last != nil:
-		return lastStepSequence(a.last, a.lastIn)
+		return lastStepSequence(a.last, a.lastIn, env)
 	}
 	return !a.plain
 }
@@ -193,22 +247,24 @@ func multiItemArray(v any) bool {
 	return ok && len(items) > 1
 }
 
-// evalShapedArg evaluates a call's first argument and its shape.
-func evalShapedArg(node *parser.Node, input any, env *Environment) (any, argShape, error) {
+// evalShapedArg evaluates a call's first argument and its shape, reading
+// the value it names as far as read says (see evalNamed).
+func evalShapedArg(node *parser.Node, input any, env *Environment, read argRead) (any, argShape, error) {
 	if node.Group() != nil || node.KeepArray() && !keepsShape(node) {
 		v, err := Eval(node, input, env)
 		return v, argShape{}, err
 	}
 	switch node.Type { //nolint:exhaustive // only node types whose result shape differs from a plain Eval
 	case parser.NodeFunction:
-		raw, err := evalFunctionSequence(node, input, env)
+		raw, err := evalFunctionSequence(node, input, env, read)
 		_, seq := raw.(*Sequence)
 		return CollapseAndKeep(raw, false), argShape{plain: !seq}, err
 	case parser.NodeUnary, parser.NodeSort:
 		v, err := Eval(node, input, env)
 		return v, argShape{plain: node.Type == parser.NodeSort || node.Value == "["}, err
 	case parser.NodeVariable:
-		v, err := Eval(node, input, env)
+		v := variableValue(node, input, env, read)
+		var err error
 		if node.Value == "" || node.Value == "$" {
 			// The context and the root input are one item each, not
 			// sequences.
@@ -216,7 +272,7 @@ func evalShapedArg(node *parser.Node, input any, env *Environment) (any, argShap
 		}
 		return v, argShape{last: node, env: env}, err
 	case parser.NodeBind:
-		return evalShapedBind(node, input, env)
+		return evalShapedBind(node, input, env, read)
 	case parser.NodeCondition:
 		return evalShapedCondition(node, input, env)
 	case parser.NodeBinary:
@@ -227,21 +283,19 @@ func evalShapedArg(node *parser.Node, input any, env *Environment) (any, argShap
 			return evalShapedChain(node, input, env)
 		case "[":
 			if !subscriptsName(node) || !isContextArray(input, env) {
-				return evalShapedSubscript(node, input, env)
+				return evalShapedSubscript(node, input, env, read)
 			}
 		}
 		v, err := Eval(node, input, env)
 		return v, argShape{last: node, lastIn: input}, err
+	case parser.NodeWildcard:
+		v, err := evalNamed(node, input, env, read)
+		return v, argShape{}, err
 	case parser.NodeName:
-		v, err := Eval(node, input, env)
+		v, err := evalNamed(node, input, env, read)
 		return v, argShape{last: node, lastIn: input}, err
 	case parser.NodePath:
-		if pathHasTupleStep(node.Steps()) {
-			v, err := Eval(node, input, env)
-			return v, argShape{}, err
-		}
-		v, lastIn, err := evalPathSimpleLast(node, input, env)
-		return v, argShape{last: node.Steps()[len(node.Steps())-1], lastIn: lastIn}, err
+		return evalShapedPath(node, input, env, read)
 	case parser.NodeBlock:
 		return evalShapedBlock(node, input, env)
 	}
@@ -274,24 +328,34 @@ func evalShapedBlock(node *parser.Node, input any, env *Environment) (any, argSh
 			return nil, argShape{}, err
 		}
 	}
-	v, shape, err := evalShapedArg(node.Expressions()[last], input, childEnv)
+	v, shape, err := evalShapedArg(node.Expressions()[last], input, childEnv, readWhole)
 	return settleRaw(v, false), shape, err
 }
 
 // evalShapedBind is evalBind, taking the shape of its right side, which it
-// marks on the variable when that holds a plain array.
-func evalShapedBind(node *parser.Node, input any, env *Environment) (any, argShape, error) {
-	val, shape, err := evalShapedArg(node.Right, input, env)
+// marks on the variable when that holds a plain array. The variable holds
+// the value as readTop returns it, read where the expression reads the
+// variable, as one the evaluation was given is (see lookupGiven): binding
+// an object to take a field of it later never walks the object. The value
+// of the binding itself is read as far as read says.
+func evalShapedBind(node *parser.Node, input any, env *Environment, read argRead) (any, argShape, error) {
+	val, shape, err := evalShapedArg(node.Right, input, env, readShape)
 	if err != nil {
 		return nil, argShape{}, err
 	}
 	if seq, ok := val.(*Sequence); ok {
 		val = CollapseSequence(seq)
 	}
-	plain := multiItemArray(val) && !shape.sequence()
+	plain := multiItemArray(val) && !shape.sequence(env)
 	env.Bind(node.Left.Value, val)
 	if plain {
 		env.markPlainArray(node.Left.Value)
+	}
+	if env.readsGo() && !isScalar(val) {
+		env.unread = true
+		if read == readWhole {
+			val = env.readAll(val)
+		}
 	}
 	return settleRaw(val, false), argShape{plain: plain}, nil
 }
@@ -299,11 +363,7 @@ func evalShapedBind(node *parser.Node, input any, env *Environment) (any, argSha
 // evalShapedCondition is evalCondition, taking the shape of the branch it
 // evaluates.
 func evalShapedCondition(node *parser.Node, input any, env *Environment) (any, argShape, error) {
-	cond, err := Eval(node.Condition(), input, env)
-	if err != nil {
-		return nil, argShape{}, err
-	}
-	truthy, err := ToBooleanEnv(cond, env)
+	truthy, err := evalTested(node.Condition(), input, env)
 	if err != nil {
 		return nil, argShape{}, err
 	}
@@ -314,7 +374,7 @@ func evalShapedCondition(node *parser.Node, input any, env *Environment) (any, a
 	if branch == nil {
 		return nil, argShape{}, nil
 	}
-	v, shape, err := evalShapedArg(branch, input, env)
+	v, shape, err := evalShapedArg(branch, input, env, readWhole)
 	return settleRaw(v, false), shape, err
 }
 
@@ -325,7 +385,7 @@ func evalShapedDefault(node *parser.Node, input any, env *Environment) (any, arg
 		v, err := Eval(node, input, env)
 		return v, argShape{}, err
 	}
-	left, shape, err := evalShapedArg(node.Left, input, env)
+	left, shape, err := evalShapedArg(node.Left, input, env, readWhole)
 	if err != nil {
 		return nil, argShape{}, err
 	}
@@ -338,13 +398,13 @@ func evalShapedDefault(node *parser.Node, input any, env *Environment) (any, arg
 	if keep {
 		return settleRaw(left, false), shape, nil
 	}
-	right, shape, err := evalShapedArg(node.Right, input, env)
+	right, shape, err := evalShapedArg(node.Right, input, env, readWhole)
 	return settleRaw(right, false), shape, err
 }
 
 // evalShapedChain is the ~> operator, taking the shape of its result.
 func evalShapedChain(node *parser.Node, input any, env *Environment) (any, argShape, error) {
-	left, shape, err := evalShapedArg(node.Left, input, env)
+	left, shape, err := evalShapedArg(node.Left, input, env, readWhole)
 	if err != nil {
 		return nil, argShape{}, err
 	}
@@ -353,8 +413,8 @@ func evalShapedChain(node *parser.Node, input any, env *Environment) (any, argSh
 
 // evalShapedSubscript is evalSubscriptValue, taking the shape of the
 // selection: a filter selecting one array item returns that item whole.
-func evalShapedSubscript(node *parser.Node, input any, env *Environment) (any, argShape, error) {
-	raw, err := evalSubscriptStage(node, input, env)
+func evalShapedSubscript(node *parser.Node, input any, env *Environment, read argRead) (any, argShape, error) {
+	raw, _, err := subscriptStage(node, input, env, read != readWhole)
 	if seq, ok := raw.(*Sequence); ok && err == nil {
 		return CollapseSequence(seq), argShape{plain: len(seq.Values) == 1}, nil
 	}
@@ -368,14 +428,14 @@ func callShaped(fn any, args []any, first argShape, focus any, env *Environment,
 	var plain plainArgs
 	lambdaCall := isLambda(fn)
 	if lambdaCall && len(args) > 0 {
-		plain = plain.with(0, args[0], first)
+		plain = plain.with(0, args[0], first, env)
 	}
 	result, err := invokeFunction(fn, args, plain, focus, env, true)
 	if err != nil {
 		return nil, argShape{}, err
 	}
 	seq, isSeq := result.(*Sequence)
-	if isSeq && seq.ArgShaped && !lambdaCall && !first.sequence() {
+	if isSeq && seq.ArgShaped && !lambdaCall && !first.sequence(env) {
 		return slices.Clip(seq.Values), argShape{plain: true}, nil
 	}
 	return CollapseAndKeep(result, keepArray), argShape{plain: !isSeq}, nil
@@ -390,7 +450,7 @@ func callShaped(fn any, args []any, first argShape, focus any, env *Environment,
 // (whose values jsonata-js concatenates into a plain array), or a block
 // ending in one of these; or it is a number-literal pick from one item,
 // which returns an array item whole. A filter always yields a sequence.
-func lastStepSequence(step *parser.Node, in any) bool {
+func lastStepSequence(step *parser.Node, in any, env *Environment) bool {
 	items, mapped := in.([]any)
 	item, oneItem := in, !mapped
 	if mapped && len(items) == 1 {
@@ -407,9 +467,9 @@ func lastStepSequence(step *parser.Node, in any) bool {
 		// [] makes a constructor step's array, not a block's, a sequence.
 		return step.KeepArray() && step.Type == parser.NodeUnary || mapped && len(items) != 1
 	case step.Type == parser.NodeVariable && step.Value == "":
-		return !oneItem || !IsArray(item)
+		return !oneItem || !IsArray(env.readTop(item))
 	case step.Type == parser.NodeWildcard:
-		return !oneItem || !holdsArrayValue(item)
+		return !oneItem || !holdsArrayValue(env.readAll(item))
 	case step.Type == parser.NodeBlock && len(step.Expressions()) > 0:
 		last := step.Expressions()[len(step.Expressions())-1]
 		if !oneItem {
@@ -418,7 +478,7 @@ func lastStepSequence(step *parser.Node, in any) bool {
 			// The block's $ is the whole item, which a field inside it maps over.
 			return !IsArray(item)
 		}
-		return lastStepSequence(last, item)
+		return lastStepSequence(last, item, env)
 	case step.Type != parser.NodeName:
 		return true
 	case !mapped:
@@ -434,7 +494,7 @@ func lastStepSequence(step *parser.Node, in any) bool {
 			if defined > 1 {
 				return true
 			}
-			_, plain = val.([]any)
+			_, plain = env.readTop(val).([]any)
 		}
 	}
 	return !plain
@@ -705,6 +765,13 @@ func evalLambdaBody(f *Lambda, args []any, plain plainArgs, focus any, env *Envi
 	}
 	childEnv := NewChildEnvironment(f.Closure)
 	childEnv.calls = counter
+	// The body reads Go values when the lambda captured some or is passed
+	// some.
+	childEnv.goValues = childEnv.goValues || env.readsGo()
+	if counter.flags&unreadArgs != 0 {
+		counter.flags &^= unreadArgs
+		childEnv.unread = true
+	}
 	for i, param := range f.Params {
 		if i < len(args) {
 			childEnv.Bind(param, args[i])
@@ -820,7 +887,7 @@ func invokeFunction(fn any, args []any, plain plainArgs, focus any, env *Environ
 		if checked {
 			n := len(args)
 			var err error
-			if args, err = checkCallArgs(fn, args, focus); err != nil {
+			if args, err = checkCallArgs(fn, args, focus, env); err != nil {
 				return nil, err
 			}
 			if len(args) != n {

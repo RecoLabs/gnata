@@ -13,8 +13,8 @@ func TestNodeSize(t *testing.T) {
 	if size := unsafe.Sizeof(Node{}); size != 56 {
 		t.Fatalf("Node is %d bytes, want 56", size)
 	}
-	if size := unsafe.Sizeof(nodeExt{}); size != 168 {
-		t.Fatalf("nodeExt is %d bytes, want 168", size)
+	if size := unsafe.Sizeof(nodeExt{}); size != 176 {
+		t.Fatalf("nodeExt is %d bytes, want 176", size)
 	}
 }
 

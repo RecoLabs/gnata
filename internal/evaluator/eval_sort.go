@@ -92,7 +92,7 @@ func evalSort(node *parser.Node, input any, env *Environment) (any, error) {
 func evalSortInput(node *parser.Node, input any, env *Environment) (any, error) {
 	switch {
 	case startsRootPath(node.Left, input, env):
-		return evalStepOnce(node.Left, input, unwrapRoot(env))
+		return evalStepOnce(node.Left, input, unwrapRoot(env), false)
 	case filtersStep(node.Left):
 		// A step's filter stages select a sequence, whose items the sort
 		// orders; any other filter collapses its selection (see
@@ -100,7 +100,7 @@ func evalSortInput(node *parser.Node, input any, env *Environment) (any, error) 
 		return rawSelection(evalSubscriptStage(node.Left, input, env))
 	case endsInFilter(node.Left):
 		// A path whose last step is a filter also selects a sequence.
-		items, _, err := evalPathSimpleSteps(node.Left, input, env)
+		items, _, err := evalPathSimpleSteps(node.Left, input, env, readWhole, pathStart{})
 		return rawSelection(items, err)
 	case isSimplePath(node.Left):
 		return evalPathSequence(node.Left, input, env)
@@ -125,7 +125,7 @@ func isSimplePath(node *parser.Node) bool {
 // to, which jsonata-js does to the path's sequence before it collapses: a
 // sequence holding one array is one item, returned as a RawSequence.
 func evalPathSequence(path *parser.Node, input any, env *Environment) (any, error) {
-	result, _, err := evalPathSimpleSteps(path, input, env)
+	result, _, err := evalPathSimpleSteps(path, input, env, readWhole, pathStart{})
 	seq, ok := result.(*Sequence)
 	if err != nil || !ok {
 		return result, err

@@ -1,6 +1,7 @@
 package evaluator
 
 import (
+	"encoding/json"
 	"slices"
 
 	"github.com/recolabs/gnata/internal/parser"
@@ -20,10 +21,86 @@ type pathCtx struct {
 // When any step binds a #$var, @$var or ancestor, it switches to tuple-aware
 // evaluation so the binding remains visible in subsequent steps.
 func evalPath(node *parser.Node, input any, env *Environment) (any, error) {
+	result, _, stop, ok := plainPath(node, input, env, readWhole)
+	if ok {
+		return result, nil
+	}
 	if pathHasTupleStep(node.Steps()) {
 		return evalPathTuple(node, input, env)
 	}
-	return evalPathSimple(node, input, env)
+	result, _, err := evalPathSimpleLast(node, input, env, readWhole, stop)
+	return result, err
+}
+
+// pathStart is where the steps of a path start: at step i with the object
+// ctx as their context, when plainPath walked the steps before it, or at
+// the path's first step with its input, the zero value.
+type pathStart struct {
+	ctx map[string]any
+	i   int
+}
+
+// at returns the context and the index of the step a path of input starts
+// at.
+func (p pathStart) at(input any) (ctx any, i int) {
+	if p.ctx == nil {
+		return input, 0
+	}
+	return p.ctx, p.i
+}
+
+// plainPath evaluates a path of plain field names (see
+// parser.Node.PlainNames) over nested objects of decoded JSON: one lookup
+// per step, with none of the handling of arrays, sequences and bindings a
+// step otherwise needs. It answers only when every step but the last finds
+// a map[string]any and the last finds one, an array, a string, a number
+// or a bool, or when a field is missing, which makes the path undefined.
+// Anything else, an array on the way or a Go value among them, is left to
+// the steps (ok is false), which start at stop, the step that found it.
+// lastIn and read are as in evalPathSimpleLast.
+func plainPath(node *parser.Node, input any, env *Environment, read argRead) (result, lastIn any, stop pathStart, ok bool) {
+	if !node.PlainNames() {
+		return nil, nil, pathStart{}, false
+	}
+	ctx, isMap := input.(map[string]any)
+	if !isMap {
+		return nil, nil, pathStart{}, false
+	}
+	steps := node.Steps()
+	last := len(steps) - 1
+	for i, step := range steps[:last] {
+		val, found := ctx[step.Value]
+		if !found {
+			return nil, nil, pathStart{}, true
+		}
+		next, isMap := val.(map[string]any)
+		if !isMap {
+			return nil, nil, pathStart{ctx: ctx, i: i}, false
+		}
+		ctx = next
+	}
+	val, found := ctx[steps[last].Value]
+	if !found {
+		return nil, ctx, pathStart{}, true
+	}
+	switch arr := val.(type) {
+	case string, float64, bool, json.Number:
+		return val, ctx, pathStart{}, true
+	case []any:
+		// A nil array is left to the steps, which read it as [].
+		if arr != nil {
+			if read == readWhole {
+				val = env.readAll(val)
+			}
+			return val, ctx, pathStart{}, true
+		}
+	case map[string]any:
+		if read == readWhole {
+			val = env.readAll(val)
+		}
+		return val, ctx, pathStart{}, true
+	}
+	return nil, nil, pathStart{ctx: ctx, i: last}, false
 }
 
 // pathHasTupleStep reports whether any step binds a #$var, @$var or
@@ -32,17 +109,14 @@ func pathHasTupleStep(steps []*parser.Node) bool {
 	return slices.ContainsFunc(steps, stepHasBinding)
 }
 
-// evalPathSimple is step-by-step path evaluation for paths with no index,
-// focus or ancestor bindings.
-func evalPathSimple(node *parser.Node, input any, env *Environment) (any, error) {
-	result, _, err := evalPathSimpleLast(node, input, env)
-	return result, err
-}
-
-// evalPathSimpleLast is evalPathSimple, also returning the last step's
-// input (see argShape).
-func evalPathSimpleLast(node *parser.Node, input any, env *Environment) (result, lastIn any, _ error) {
-	result, lastIn, err := evalPathSimpleSteps(node, input, env)
+// evalPathSimpleLast is step-by-step path evaluation for paths with no
+// index, focus or ancestor bindings, also returning the last step's input
+// (see argShape). read is how far the values a last field step finds are
+// read, and from is where plainPath left the path to the steps.
+func evalPathSimpleLast(
+	node *parser.Node, input any, env *Environment, read argRead, from pathStart,
+) (result, lastIn any, _ error) {
+	result, lastIn, err := evalPathSimpleSteps(node, input, env, read, from)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -57,13 +131,19 @@ func evalPathSimpleLast(node *parser.Node, input any, env *Environment) (result,
 
 // evalPathSimpleSteps is evalPathSimpleLast without collapsing the last
 // step's result sequence.
-func evalPathSimpleSteps(node *parser.Node, input any, env *Environment) (result, lastIn any, _ error) { //nolint:gocyclo // dispatch
-	result = input
+//
+//nolint:gocyclo // dispatch
+func evalPathSimpleSteps(
+	node *parser.Node, input any, env *Environment, read argRead, from pathStart,
+) (result, lastIn any, _ error) {
+	result, start := from.at(input)
 	prevWasMapper := false
 	// keptMissing: the previous step kept an undefined base as its one item,
 	// which the next step takes as an undefined context, as in jsonata-js.
 	keptMissing := false
-	for i, step := range node.Steps() {
+	goMode, unread, steps := env.readsGo(), node.UnreadSteps(), node.Steps()
+	for i := start; i < len(steps); i++ {
+		step := steps[i]
 		if i > 0 && result == nil && !keptMissing {
 			return nil, nil, nil
 		}
@@ -77,6 +157,10 @@ func evalPathSimpleSteps(node *parser.Node, input any, env *Environment) (result
 
 		var err error
 		lastIn = result
+		// A step whose values nothing reads but the next step, or the
+		// caller of a path read no further, leaves them as readTop
+		// returns them (see parser.Node.UnreadSteps).
+		top := goMode && unread>>uint(i)&1 != 0 && (read != readWhole || i < len(node.Steps())-1)
 		// A constructed array, as in a.[b, c], is one context item for the
 		// step rather than a sequence to map over.
 		switch _, consItem := result.(ConsArray); {
@@ -86,20 +170,20 @@ func evalPathSimpleSteps(node *parser.Node, input any, env *Environment) (result
 			result, err = evalVariableStep(step, result, env, i == len(node.Steps())-1)
 		case i == 0 && startsRootPath(step, result, env):
 			env = unwrapRoot(env)
-			if result, err = evalStepOnce(step, result, env); err == nil {
+			if result, err = evalStepOnce(step, result, env, top); err == nil {
 				err = checkRootStep(step, result, i == len(node.Steps())-1, env)
 			}
 		case i == 0 && subscriptsName(step) && isContextArray(result, env):
 			// A predicated field maps over an array of contexts, as jsonata-js
 			// does when it evaluates it as a one-step path.
-			result, err = evalPathStep(step, result, env, true, node.KeepSingletonArray(), i == len(node.Steps())-1)
+			result, err = evalPathStep(step, result, env, true, node.KeepSingletonArray(), i == len(node.Steps())-1, top)
 		case !prevWasMapper && isSubscript(step) && step.Group() == nil && i < len(node.Steps())-1:
-			if result, keptMissing, err = subscriptStage(step, result, env); err == nil {
+			if result, keptMissing, err = subscriptStage(step, result, env, top); err == nil {
 				err = checkSequenceLength(result, env)
 			}
 			result = selectionContexts(step, result, i > 0)
 		default:
-			result, err = evalPathStep(step, result, env, prevWasMapper, node.KeepSingletonArray(), i == len(node.Steps())-1)
+			result, err = evalPathStep(step, result, env, prevWasMapper, node.KeepSingletonArray(), i == len(node.Steps())-1, top)
 		}
 		if err != nil {
 			return nil, nil, err
@@ -263,7 +347,7 @@ func evalConsArrayStep(step *parser.Node, input any, env *Environment, keepSingl
 	case step.Type == parser.NodeUnary && step.Value == "{":
 		return consArrayGroup(step, input, env)
 	}
-	return evalPathStep(step, input, env, false, keepSingleton, false)
+	return evalPathStep(step, input, env, false, keepSingleton, false, false)
 }
 
 // consArrayGroup applies a {...} step to a constructed array taken as one
@@ -847,10 +931,13 @@ func mergeGroupEnvs(envs []*Environment) *Environment {
 // Under WithSequence, the step's result counts against the limit, as
 // jsonata-js builds it as a sequence, except a last step's lone result that
 // is passed through as is (see pathStepValue).
+//
+// top marks a field or variable step whose values the next step reads a
+// field of (see parser.Node.UnreadSteps).
 func evalPathStep(
-	step *parser.Node, input any, env *Environment, prevWasMapper, keepSingletonArray, lastStep bool,
+	step *parser.Node, input any, env *Environment, prevWasMapper, keepSingletonArray, lastStep, top bool,
 ) (any, error) {
-	result, err := pathStepValue(step, input, env, prevWasMapper, keepSingletonArray, lastStep)
+	result, err := pathStepValue(step, input, env, prevWasMapper, keepSingletonArray, lastStep, top)
 	if err != nil || lastStep {
 		return result, err
 	}
@@ -861,7 +948,7 @@ func evalPathStep(
 // last; a last step over several contexts is bounded here, where its lone
 // result is known.
 func pathStepValue( //nolint:gocyclo,funlen // dispatch
-	step *parser.Node, input any, env *Environment, prevWasMapper, keepSingletonArray, lastStep bool,
+	step *parser.Node, input any, env *Environment, prevWasMapper, keepSingletonArray, lastStep, top bool,
 ) (any, error) {
 	// A leading step's own group, as on (a){k: v} or *{k: v}, groups the
 	// step's result.
@@ -873,10 +960,15 @@ func pathStepValue( //nolint:gocyclo,funlen // dispatch
 	// number, boolean and null steps (S0213).
 	switch step.Type { //nolint:exhaustive // only step types that handle array inputs natively; the rest map over the input
 	case parser.NodeWildcard:
-		return evalPathStepWildcard(step, input, env)
+		return evalPathStepWildcard(step, input, env, top)
 	case parser.NodeName:
-		return evalNameStep(step, input, env, lastStep)
-	case parser.NodeVariable, parser.NodeString:
+		return evalNameStep(step, input, env, lastStep, top)
+	case parser.NodeVariable:
+		if top {
+			return variableValue(step, input, env, readShape), nil
+		}
+		return Eval(step, input, env)
+	case parser.NodeString:
 		return Eval(step, input, env)
 	case parser.NodeSort: // Sort steps must be applied to the full accumulated input, not mapped per-element.
 		return evalSortStep(step, input, env)
@@ -893,7 +985,8 @@ func pathStepValue( //nolint:gocyclo,funlen // dispatch
 		// Subscript steps map per-element when preceded by a mapping step (prevWasMapper=true).
 		// When NOT preceded by a mapper, apply the subscript to the whole collected array.
 		if step.Value == "[" && step.Left != nil && !prevWasMapper {
-			return evalSubscriptStage(step, input, env)
+			result, _, err := subscriptStage(step, input, env, top)
+			return result, err
 		}
 	}
 
@@ -907,7 +1000,7 @@ func pathStepValue( //nolint:gocyclo,funlen // dispatch
 	arr, ok := pathStepArray(input)
 	if !ok {
 		if step.Type == parser.NodeFunction {
-			return evalFunction(step, input, env)
+			return evalFunctionRead(step, input, env, stepRead(top))
 		}
 		return Eval(step, input, env)
 	}
@@ -919,13 +1012,17 @@ func pathStepValue( //nolint:gocyclo,funlen // dispatch
 	switch {
 	case step.Type == parser.NodeFunction:
 		evalItem = evalFunction
+	case isSubscript(step) && top:
+		evalItem = evalSubscriptShape
 	case isSubscript(step):
 		evalItem = evalSubscriptStage
 	}
 	var lone any // the last defined item result
 	defined := 0
 	for _, item := range arr {
-		val, err := evalItem(step, NilAsNull(item), env)
+		// The items of an array the previous step left unread are read
+		// as a predicate's are (see filterByPredicate).
+		val, err := evalItem(step, NilAsNull(env.readTop(item)), env)
 		if err != nil {
 			return nil, err
 		}
@@ -1085,7 +1182,7 @@ func evalTupleContextStep(
 	case step.Type == parser.NodeWildcard && step.Group() == nil:
 		result, err = evalWildcard(step, val, env)
 	case beforeStream && isSubscript(step) && step.Group() == nil:
-		if result, missing, err = subscriptStage(step, val, env); err == nil {
+		if result, missing, err = subscriptStage(step, val, env, false); err == nil {
 			err = checkSequenceLength(result, env)
 		}
 		// A step's filter stages pass on their selection items as they are;
@@ -1096,11 +1193,11 @@ func evalTupleContextStep(
 			result = CollapseSequences(result)
 		}
 	case beforeStream:
-		if result, err = evalPathStep(step, val, env, false, keepSingleton, false); err == nil {
+		if result, err = evalPathStep(step, val, env, false, keepSingleton, false, false); err == nil {
 			result = CollapseSequences(result)
 		}
 	default:
-		result, err = evalStepOnce(step, val, env)
+		result, err = evalStepOnce(step, val, env, false)
 	}
 	if err != nil {
 		return nil, false, err
@@ -1115,21 +1212,34 @@ func evalTupleContextStep(
 	return result, missing, nil
 }
 
+// stepRead returns how far the result of a call that is a path's step is
+// read: by the next step alone when top says so.
+func stepRead(top bool) argRead {
+	if top {
+		return readShape
+	}
+	return readWhole
+}
+
 // evalStepOnce evaluates step once against val, as jsonata-js evaluates a
 // step of a running tuple stream (evaluateTupleStep), or one starting a
 // path over the root array it wraps as one item: a call on an array value
 // sees the whole array, where a plain step maps over its items.
-func evalStepOnce(step *parser.Node, val any, env *Environment) (any, error) {
+func evalStepOnce(step *parser.Node, val any, env *Environment, top bool) (any, error) {
 	switch {
 	case step.Type == parser.NodeFunction && step.Group() == nil:
-		return evalFunction(step, val, env)
+		return evalFunctionRead(step, val, env, stepRead(top))
 	case isSubscript(step) && step.Group() == nil:
 		return evalSubscriptValue(step, val, env)
 	case step.Type == parser.NodeName && step.Group() == nil:
 		if step.KeepArray() {
-			return keepStepResult(evalLookup(step, val, env))
+			return keepStepResult(evalLookup(step, val, env, top))
 		}
-		return evalLookup(step, val, env)
+		return evalLookup(step, val, env, top)
+	case step.Type == parser.NodeVariable && top:
+		return variableValue(step, val, env, readShape), nil
+	case step.Type == parser.NodeWildcard && step.Group() == nil && top:
+		return wildcardOf(env.readTop(val), env, true)
 	}
 	return Eval(step, val, env)
 }
@@ -1392,8 +1502,7 @@ func pathStepArray(input any) ([]any, bool) {
 
 // evalPathStepDescendant evaluates a ** path step (see collector.descendants).
 func evalPathStepDescendant(input any, env *Environment) (any, error) {
-	c := collector{env: env}
-	c.descendants(input)
+	c := collectDescendants(input, env)
 	if c.err != nil || len(c.values) == 0 {
 		return nil, c.err
 	}

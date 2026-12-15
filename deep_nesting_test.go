@@ -56,7 +56,12 @@ func deepArrayOf(leaf any) any {
 }
 
 func deepObject() any {
-	var v any = 1.0
+	return deepObjectOf(1.0)
+}
+
+// deepObjectOf nests leaf in deepNesting objects.
+func deepObjectOf(leaf any) any {
+	v := leaf
 	for range deepNesting {
 		v = map[string]any{"a": v}
 	}
@@ -108,6 +113,9 @@ func TestDeepNesting(t *testing.T) {
 		},
 		{desc: "boolean of an array", expr: "$boolean($)", data: deepArrayOf(0.0), want: false},
 		{desc: "flatten an array", expr: "$count($flatten($))", data: deepArray(), want: 1.0},
+		{desc: "convert a Go int deep in arrays", expr: "$length($string($))", data: deepArrayOf(1), want: float64(len(arrayJSON))},
+		{desc: "convert a Go int deep in objects", expr: "$length($string($))", data: deepObjectOf(1), want: float64(len(objectJSON))},
+		{desc: "convert along a path deep in arrays", expr: "a + 1", data: deepArrayOf(map[string]any{"a": 1}), want: 2.0},
 	}
 	for _, tC := range testCases {
 		t.Run(tC.desc, func(t *testing.T) {

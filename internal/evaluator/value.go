@@ -556,7 +556,9 @@ func EachLeaf(what string, arr []any, depth int, env *Environment, visit func(it
 			stack = stack[:len(stack)-1]
 			continue
 		}
-		item := top.items[top.next]
+		// An item a step left as readTop returns its array (see wildcardOf)
+		// may itself be an array of the caller's.
+		item := env.readTop(top.items[top.next])
 		top.next++
 		if visits%cancelCheckInterval == 0 {
 			if err := env.Err(); err != nil {

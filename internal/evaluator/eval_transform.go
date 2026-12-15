@@ -51,7 +51,12 @@ func (c *transformClone) clone(v any) (any, error) {
 	return copyTree(v, c, &valuePath{what: "clone"})
 }
 
-func (c *transformClone) leaf(v any) (any, bool) { return cloneLeaf(v) }
+func (c *transformClone) leaf(v any) (any, bool) {
+	if sharedByCopy(v, c.env) {
+		return v, true
+	}
+	return cloneLeaf(v)
+}
 
 func (c *transformClone) frame(v any) (copyFrame, error) {
 	if err := c.env.Err(); err != nil {

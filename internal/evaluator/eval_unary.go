@@ -77,14 +77,16 @@ func evalUnary(node *parser.Node, input any, env *Environment) (any, error) {
 		return result, nil
 
 	case "{":
-		return evalObjectConstructor(node, input, env)
+		return evalObjectConstructor(node, input, env, readWhole)
 
 	default:
 		return nil, fmt.Errorf("unknown unary operator: %s", node.Value)
 	}
 }
 
-func evalObjectConstructor(node *parser.Node, input any, env *Environment) (any, error) {
+// evalObjectConstructor builds the object node constructs, each value read
+// as far as read says (see evalNamed).
+func evalObjectConstructor(node *parser.Node, input any, env *Environment, read argRead) (any, error) {
 	// As jsonata-js evaluateGroupExpression, an object constructor over an
 	// array groups its items, unless the array is the root input jsonata-js
 	// wraps as one item, which its pairs then see unwrapped.
@@ -116,7 +118,7 @@ func evalObjectConstructor(node *parser.Node, input any, env *Environment) (any,
 		if result.Has(key) {
 			return nil, &JSONataError{Code: "D1009", Message: fmt.Sprintf("duplicate key: %q", key)}
 		}
-		val, err := Eval(valNode, input, env)
+		val, err := evalNamed(valNode, input, env, read)
 		if err != nil {
 			return nil, err
 		}

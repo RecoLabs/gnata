@@ -170,7 +170,8 @@ func Compile(expr string, opts ...Option) (*Expression, error) {
 // It receives evaluated arguments and the current context value (focus).
 // Numbers arrive as float64 or json.Number (always so for numbers computed
 // under WithDecimalPrecision); evaluator-style helpers such as a type switch
-// on both handle either.
+// on both handle either. A value of the caller's data or variables that the
+// expression passes on unchanged arrives as the caller gave it (see Eval).
 type CustomFunc func(args []any, focus any) (any, error)
 
 // CustomEnvironment is a reusable root environment containing standard library
@@ -214,15 +215,16 @@ func newEnv(customFuncs map[string]CustomFunc, sharedArgs bool) *evaluator.Envir
 // returns the regex; any other map of that shape is an object.
 func wrapCustomFunc(fn CustomFunc, sharedArgs bool) evaluator.EnvAwareBuiltin {
 	return func(args []any, focus any, env *evaluator.Environment) (any, error) {
+		origins := env.GoOrigins()
 		var passed evaluator.RegexMaps
 		for i, a := range args {
-			normalized, err := evaluator.NormalizeTree(a, sharedArgs, &passed, env)
+			normalized, err := evaluator.NormalizeTree(origins.Restore(a), sharedArgs, &passed, env)
 			if err != nil {
 				return nil, err
 			}
 			args[i] = normalized
 		}
-		focus, err := evaluator.NormalizeTree(focus, sharedArgs, &passed, env)
+		focus, err := evaluator.NormalizeTree(origins.Restore(focus), sharedArgs, &passed, env)
 		if err != nil {
 			return nil, err
 		}
@@ -230,7 +232,8 @@ func wrapCustomFunc(fn CustomFunc, sharedArgs bool) evaluator.EnvAwareBuiltin {
 		if re := passed.Lookup(result); re != nil {
 			return re, err
 		}
-		return result, err
+		// The function's own Go values are read as Eval reads its input.
+		return env.ReadGoResult(result, args, focus, sharedArgs), err
 	}
 }
 
@@ -261,12 +264,34 @@ func recoverEvalPanic(errp *error) { //nolint:gocritic // ptrToRefParam: must mu
 	}
 }
 
-// evalCore is the shared evaluation logic for all Eval variants.
-func (e *Expression) evalCore(ctx context.Context, data any, parent *evaluator.Environment, vars map[string]any) (result any, err error) {
+// goValues marks an evaluation's data and vars as the caller's Go values
+// (see Eval), and holds the conversions made of them so far, nil for none,
+// which the expressions of one batch share.
+type goValues struct {
+	origins *evaluator.GoOrigins
+}
+
+// evalCore evaluates the expression against data and vars. With goVals nil
+// they are in the evaluator's shapes, as decoded JSON is; otherwise they
+// are the caller's Go values, each converted where the expression reads it
+// and handed back where the result passes it through (see Eval).
+func (e *Expression) evalCore(
+	ctx context.Context, data any, parent *evaluator.Environment, vars map[string]any, goVals *goValues,
+) (result any, err error) {
 	defer recoverEvalPanic(&err)
 	env := evaluator.NewChildEnvironment(parent)
 	env.ResetCallCounter()
 	env.SetContext(ctx)
+	if goVals != nil {
+		env.ReadGoValues(goVals.origins)
+		switch data.(type) {
+		case map[string]any, *evaluator.OrderedMap:
+			// An object's fields are read as the expression reaches them.
+		default:
+			// Any other input is one value, read whole.
+			data = env.ReadGoValue(data)
+		}
+	}
 	if e.options != nil {
 		if e.options.timeout > 0 {
 			env.SetDeadline(time.Now().Add(e.options.timeout))
@@ -286,7 +311,7 @@ func (e *Expression) evalCore(ctx context.Context, data any, parent *evaluator.E
 	for k, v := range vars {
 		env.Bind(k, v)
 	}
-	result, err = evaluator.Eval(e.ast, data, env)
+	result, err = evaluator.EvalResult(e.ast, data, env)
 	if err != nil {
 		if env.DeadlineExceeded() {
 			return nil, &evaluator.JSONataError{Code: "D1012", Message: fmt.Sprintf("Evaluation timeout after %s", e.options.timeout)}
@@ -299,13 +324,66 @@ func (e *Expression) evalCore(ctx context.Context, data any, parent *evaluator.E
 	if re, ok := result.(*evaluator.RegexLiteral); ok {
 		return re.ToMap(), nil
 	}
-	return evaluator.StripTypedArrays(result), nil
+	result = evaluator.StripTypedArrays(result)
+	// A custom function's result is converted in any evaluation.
+	origins := env.GoOrigins()
+	if origins == nil {
+		return result, nil
+	}
+	if goVals != nil {
+		goVals.origins = origins
+	}
+	return origins.Restore(result), nil
 }
 
-// Eval evaluates the expression against pre-parsed Go data (map[string]any, []any, scalar, nil).
+// evalGo is evalCore for data and vars given as Go values.
+func (e *Expression) evalGo(ctx context.Context, data any, parent *evaluator.Environment, vars map[string]any) (any, error) {
+	return e.evalCore(ctx, data, parent, vars, &goValues{})
+}
+
+// evalDecoded is evalCore for decoded JSON data and vars given as Go
+// values.
+func (e *Expression) evalDecoded(ctx context.Context, data any, parent *evaluator.Environment, vars map[string]any) (any, error) {
+	if len(vars) == 0 {
+		return e.evalCore(ctx, data, parent, nil, nil)
+	}
+	return e.evalCore(ctx, data, parent, vars, &goValues{})
+}
+
+// Eval evaluates the expression against pre-parsed Go data: map[string]any,
+// []any, string, float64, json.Number, bool and nil, as encoding/json decodes
+// JSON, are read as they are. Other Go values that encoding/json can encode
+// are read as their JSON: typed slices and maps such as []map[string]any or
+// map[string]string, integers, pointers, structs and json.Marshaler values
+// such as time.Time and json.RawMessage. The result is the same as EvalBytes
+// on the JSON encoding of data, and data is never modified. A value of the
+// caller's that the expression passes through unchanged comes back as it
+// was given, in the result and in a custom function's arguments: `tags`
+// on a []string returns that []string, and `n` on an int that int, while
+// values the expression computes are in the shapes above. A string or bool
+// of a named type comes back as a plain string or bool. Values with no JSON
+// form, such as functions and channels, pass through as they are. The same
+// holds for variables given to EvalWithVars and the other *WithVars entry
+// points. A value is converted where the expression reads it: one it
+// doesn't read is never looked at, a path such as order.status or $v.a.b
+// looks only at the fields it names, and a value an operator or function
+// takes whole, as $string(order) does, is checked where it is taken, and
+// again after a custom function that was passed an object, array or
+// pointer, which it may have changed. The value the expression returns,
+// and each value of an object it constructs at the top, is handed back
+// unread, and $map and $filter pass items to a function of the item, or of
+// the item and its index, unread. Input that is not an object is one value,
+// read whole. A struct taken whole is encoded by encoding/json, so pass a
+// handle the expression only hands to custom functions straight to them,
+// as in $use($client). A custom function takes a field whose JSON is a
+// string, number or bool as the caller gave it, a time.Time for one. Its
+// result is read whole when the data or the variables are Go values (Eval,
+// EvalWithVars and the other *WithVars entry points); EvalBytes without
+// variables takes it as it is. A nil pointer, slice or map is null, except
+// a nil map[string]any or []any, an empty object or array.
 // Returns (nil, nil) for undefined results.
 func (e *Expression) Eval(ctx context.Context, data any) (result any, err error) {
-	return e.evalCore(ctx, data, builtinEnv, nil)
+	return e.evalGo(ctx, data, builtinEnv, nil)
 }
 
 // tryFastPathBytes attempts the pure-path (including the array-crossing
@@ -378,7 +456,7 @@ func (e *Expression) EvalBytes(ctx context.Context, data json.RawMessage) (resul
 	if err != nil {
 		return nil, err
 	}
-	return e.Eval(ctx, v)
+	return e.evalCore(ctx, v, builtinEnv, nil, nil)
 }
 
 // EvalMap evaluates the expression against a map of field names to raw JSON values.
@@ -400,7 +478,7 @@ func (e *Expression) EvalMap(ctx context.Context, data map[string]json.RawMessag
 	if err != nil {
 		return nil, err
 	}
-	return e.Eval(ctx, v)
+	return e.evalCore(ctx, v, builtinEnv, nil, nil)
 }
 
 // EvalBytesWithVars evaluates the expression against raw JSON bytes with extra
@@ -418,7 +496,7 @@ func (e *Expression) EvalBytesWithVars(ctx context.Context, data json.RawMessage
 	if err != nil {
 		return nil, err
 	}
-	return e.evalCore(ctx, v, builtinEnv, vars)
+	return e.evalDecoded(ctx, v, builtinEnv, vars)
 }
 
 // EvalBytesWithCustomFuncs evaluates raw JSON bytes using a custom
@@ -440,7 +518,7 @@ func (e *Expression) EvalBytesWithCustomFuncs(
 	if err != nil {
 		return nil, err
 	}
-	return e.evalCore(ctx, v, env, nil)
+	return e.evalCore(ctx, v, env, nil, nil)
 }
 
 // EvalBytesWithCustomEnvironmentAndVars evaluates raw JSON bytes with a
@@ -468,7 +546,7 @@ func (e *Expression) EvalBytesWithCustomEnvironmentAndVars(
 	if customEnv != nil {
 		parent = customEnv.env
 	}
-	return e.evalCore(ctx, v, parent, vars)
+	return e.evalDecoded(ctx, v, parent, vars)
 }
 
 // resolveGjsonPath resolves a gjson path from either raw bytes or a pre-decoded map.
@@ -650,7 +728,7 @@ func gjsonValueToAny(r *gjson.Result) any {
 // EvalWithCustomFuncs evaluates against pre-parsed data using a custom environment.
 // The env parameter should be created via NewCustomEnv.
 func (e *Expression) EvalWithCustomFuncs(ctx context.Context, data any, env *evaluator.Environment) (result any, err error) {
-	return e.evalCore(ctx, data, env, nil)
+	return e.evalGo(ctx, data, env, nil)
 }
 
 // EvalWithCustomEnvironmentAndVars evaluates with a pre-built custom
@@ -665,9 +743,9 @@ func (e *Expression) EvalWithCustomEnvironmentAndVars(
 	vars map[string]any,
 ) (result any, err error) {
 	if customEnv == nil {
-		return e.evalCore(ctx, data, builtinEnv, vars)
+		return e.evalGo(ctx, data, builtinEnv, vars)
 	}
-	return e.evalCore(ctx, data, customEnv.env, vars)
+	return e.evalGo(ctx, data, customEnv.env, vars)
 }
 
 // NewCustomEnv creates a root environment with all standard library functions
@@ -679,7 +757,7 @@ func NewCustomEnv(customFuncs map[string]CustomFunc) *evaluator.Environment {
 
 // EvalWithVars evaluates the expression with extra variable bindings.
 func (e *Expression) EvalWithVars(ctx context.Context, data any, vars map[string]any) (result any, err error) {
-	return e.evalCore(ctx, data, builtinEnv, vars)
+	return e.evalGo(ctx, data, builtinEnv, vars)
 }
 
 // IsFastPath reports whether this expression uses the zero-copy GJSON pure-path fast path.

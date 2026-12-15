@@ -92,12 +92,16 @@ type jsSpec struct {
 	// leaving their types to the builtin, which checks them itself or, as
 	// a gnata extension, accepts more than jsonata-js.
 	lenient bool
+	// shapeArgs is evaluator.SignedBuiltin.ShapeArgs.
+	shapeArgs bool
+	// unreadResult is evaluator.SignedBuiltin.UnreadResult.
+	unreadResult bool
 }
 
 // jsSpecs declares every registered builtin.
 var jsSpecs = map[string]jsSpec{
 	"sum":                {arity: 1, sig: "a<n>:n"},
-	"count":              {arity: 1, sig: "a:n"},
+	"count":              {arity: 1, sig: "a:n", shapeArgs: true},
 	"max":                {arity: 1, sig: "a<n>:n"},
 	"min":                {arity: 1, sig: "a<n>:n"},
 	"average":            {arity: 1, sig: "a<n>:n"},
@@ -129,23 +133,23 @@ var jsSpecs = map[string]jsSpec{
 	"random":             {arity: 0, sig: ":n"},
 	"boolean":            {arity: 1, sig: "x-:b"},
 	"not":                {arity: 1, sig: "x-:b"},
-	"map":                {arity: 2, sig: "af"},
+	"map":                {arity: 2, sig: "af", shapeArgs: true},
 	"zip":                {arity: 0, sig: "a+"},
-	"filter":             {arity: 2, sig: "af"},
+	"filter":             {arity: 2, sig: "af", shapeArgs: true, unreadResult: true},
 	"single":             {arity: 2, sig: "af?"},
 	"reduce":             {arity: 3, sig: "afj?:j"},
 	"sift":               {arity: 2, sig: "o-f?:o"},
-	"keys":               {arity: 1, sig: "x-:a<s>"},
-	"lookup":             {arity: 2, sig: "x-s:x"},
+	"keys":               {arity: 1, sig: "x-:a<s>", shapeArgs: true},
+	"lookup":             {arity: 2, sig: "x-s:x", shapeArgs: true, unreadResult: true},
 	"append":             {arity: 2, sig: "xx:a"},
-	"exists":             {arity: 1, sig: "x:b"},
+	"exists":             {arity: 1, sig: "x:b", shapeArgs: true},
 	"spread":             {arity: 1, sig: "x-:a<o>"},
 	"merge":              {arity: 1, sig: "a<o>:o"},
 	"reverse":            {arity: 1, sig: "a:a"},
 	"each":               {arity: 2, sig: "o-f:a"},
 	"error":              {arity: 1, sig: "s?:x"},
 	"assert":             {arity: 2, sig: "bs?:x"},
-	"type":               {arity: 1, sig: "x:s"},
+	"type":               {arity: 1, sig: "x:s", shapeArgs: true},
 	"sort":               {arity: 2, sig: "af?:a"},
 	"shuffle":            {arity: 1, sig: "a:a"},
 	"distinct":           {arity: 1, sig: "x:x"},
@@ -180,6 +184,8 @@ func newBuiltin(name string, fn evaluator.EnvAwareBuiltin) *evaluator.SignedBuil
 	if err != nil {
 		panic(fmt.Sprintf("$%s: %v", name, err))
 	}
+	sb.ShapeArgs = spec.shapeArgs
+	sb.UnreadResult = spec.unreadResult
 	return sb
 }
 
