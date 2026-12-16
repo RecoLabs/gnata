@@ -30,8 +30,9 @@ func NewSignedBuiltin(name string, fn EnvAwareBuiltin, sig string, arity int, va
 // checkCallArgs prepares the arguments of a call to fn as jsonata-js's
 // validateArguments does: a typed lambda's or validated builtin's signature
 // validates them, and any other signature checks only how many there are and
-// fills a missing context argument from focus.
-func checkCallArgs(fn any, args []any, focus any) ([]any, error) {
+// fills a missing context argument from focus, read at every depth where
+// it is taken (see readAll).
+func checkCallArgs(fn any, args []any, focus any, env *Environment) ([]any, error) {
 	var (
 		sig      *Signature
 		validate bool
@@ -46,11 +47,16 @@ func checkCallArgs(fn any, args []any, focus any) ([]any, error) {
 	case sig == nil:
 		return args, nil
 	case validate:
-		return sig.Validate(args, focus)
+		if sig.validatesAsGiven(args) {
+			return args, nil
+		}
+		return sig.validateMatched(args, focus, env)
 	case !sig.takes(len(args)):
 		return nil, sig.mismatchError(args)
+	case sig.injectsNothing(args):
+		return args, nil
 	default:
-		return sig.Inject(args, focus)
+		return sig.injectMatched(args, focus, env)
 	}
 }
 
@@ -197,15 +203,22 @@ func scratch[T any](buf []T, n int) []T {
 // missing or when args do not match the signature, leaving the function to
 // report the mismatch. It raises T0411 when the focus has the wrong type.
 func (s *Signature) Inject(args []any, focus any) ([]any, error) {
-	if !s.hasContext || !s.fits(len(args)) || s.fillsInOrder(args, false) {
+	if s.injectsNothing(args) {
 		return args, nil
 	}
-	return s.injectMatched(args, focus)
+	return s.injectMatched(args, focus, nil)
+}
+
+// injectsNothing is Inject's shortcut: args are returned as given, without
+// matching them against the signature.
+func (s *Signature) injectsNothing(args []any) bool {
+	return !s.hasContext || !s.fits(len(args)) || s.fillsInOrder(args, false)
 }
 
 // injectMatched is Inject without its shortcut, matching args against the
-// signature.
-func (s *Signature) injectMatched(args []any, focus any) ([]any, error) {
+// signature. A focus it inserts is read at every depth in env, which may
+// be nil (see readAll).
+func (s *Signature) injectMatched(args []any, focus any, env *Environment) ([]any, error) {
 	var countsBuf [smallMatch]int
 	counts, ok := s.match(args, scratch(countsBuf[:], len(s.params)))
 	if !ok {
@@ -224,6 +237,7 @@ func (s *Signature) injectMatched(args []any, focus any) ([]any, error) {
 	argIndex := 0
 	for i, param := range s.params {
 		if counts[i] == 0 && param.context {
+			focus = env.readAll(focus)
 			if err := checkFocus(param, focus, argIndex); err != nil {
 				return nil, err
 			}
@@ -286,18 +300,25 @@ func (param sigParam) takesAsIs(arg any, plain bool) bool {
 // the focus has the wrong type, and T0412 when an array has the wrong
 // content type.
 func (s *Signature) Validate(args []any, focus any) ([]any, error) {
+	if s.validatesAsGiven(args) {
+		return args, nil
+	}
+	return s.validateMatched(args, focus, nil)
+}
+
+// validatesAsGiven is Validate's shortcut: args are returned as given,
+// without matching them against the signature.
+func (s *Signature) validatesAsGiven(args []any) bool {
 	if len(args) == 1 && s.restOptional && s.params[0].takesAsIs(args[0], true) {
-		return args, nil
+		return true
 	}
-	if !s.fits(len(args)) || s.fillsInOrder(args, true) {
-		return args, nil
-	}
-	return s.validateMatched(args, focus)
+	return !s.fits(len(args)) || s.fillsInOrder(args, true)
 }
 
 // validateMatched is Validate without its shortcut, matching args against
-// the signature.
-func (s *Signature) validateMatched(args []any, focus any) ([]any, error) {
+// the signature. A focus it inserts is read at every depth in env, which
+// may be nil (see readAll).
+func (s *Signature) validateMatched(args []any, focus any, env *Environment) ([]any, error) {
 	var countsBuf [smallMatch]int
 	counts, ok := s.match(args, scratch(countsBuf[:], len(s.params)))
 	if !ok {
@@ -324,6 +345,7 @@ func (s *Signature) validateMatched(args []any, focus any) ([]any, error) {
 	}
 	for i, param := range s.params {
 		if counts[i] == 0 && param.context {
+			focus = env.readAll(focus)
 			if err := checkFocus(param, focus, argIndex); err != nil {
 				return nil, err
 			}

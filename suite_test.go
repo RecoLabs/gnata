@@ -192,6 +192,7 @@ func runTestCase(t *testing.T, tc *testCase) {
 		checkReferencedPaths(t, tc.Expr, expr, inputData, tc.Bindings, result)
 	}
 	checkEvalMapPruned(t, tc.Expr, expr, rawInput(t, tc), tc.Bindings)
+	checkGoValues(t, tc.Expr, expr, rawInput(t, tc), tc.Bindings)
 	if tc.Code != "" || tc.Error != nil {
 		if err == nil {
 			t.Fatalf("expected error %s, got result %v", tc.Code, result)

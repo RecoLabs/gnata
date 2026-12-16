@@ -544,6 +544,7 @@ func ParseAndProcess(src string) (*Node, error) {
 		nameSharedLabels(p.slots)
 	}
 	markRootContext(ast, true)
+	markUnreadSteps(ast)
 	if p.functions {
 		markFunctionDepths(ast)
 	}

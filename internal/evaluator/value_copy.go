@@ -191,7 +191,27 @@ type valueCloner struct {
 	env *Environment
 }
 
-func (valueCloner) leaf(v any) (any, bool) { return cloneLeaf(v) }
+func (c valueCloner) leaf(v any) (any, bool) {
+	if sharedByCopy(v, c.env) {
+		return v, true
+	}
+	return cloneLeaf(v)
+}
+
+// sharedByCopy reports whether a copy can share v rather than copy it: an
+// array a conversion made of the caller's (see GoOrigins) holding no array
+// or object, which nothing can change. Sharing it lets the result hand back
+// the caller's value.
+func sharedByCopy(v any, env *Environment) bool {
+	arr, ok := v.([]any)
+	if !ok {
+		return false
+	}
+	if _, ok := env.GoOrigins().lookup(arr); !ok {
+		return false
+	}
+	return !slices.ContainsFunc(arr, isCompound)
+}
 
 // cloneLeaf is the leaf of a copy made as through JSON, as $clone and a
 // transform copy: a function, a regex included, becomes "".

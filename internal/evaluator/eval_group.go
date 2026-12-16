@@ -22,7 +22,7 @@ func evalGroupBy(node *parser.Node, input any, env *Environment) (any, error) {
 	var err error
 	switch baseCopy.Type { //nolint:exhaustive // only node types with a sequence-returning evaluator; the rest use Eval
 	case parser.NodeFunction:
-		base, err = evalFunctionSequence(baseCopy, input, env)
+		base, err = evalFunctionSequence(baseCopy, input, env, readWhole)
 	case parser.NodeSort:
 		base, err = evalSortStep(baseCopy, input, env)
 	case parser.NodePath:

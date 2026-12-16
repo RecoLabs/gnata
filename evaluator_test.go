@@ -586,9 +586,7 @@ func TestSingletonUnwrapEdgeCases(t *testing.T) {
 				t.Fatalf("eval %q: %v", tt.expr, err)
 			}
 			if tt.want != nil && !gnata.DeepEqual(result, tt.want) {
-				got, _ := json.Marshal(result)
-				want, _ := json.Marshal(tt.want)
-				t.Fatalf("got %s, want %s", got, want)
+				t.Fatalf("got %#v, want %#v", result, tt.want)
 			}
 		})
 	}
@@ -877,7 +875,11 @@ func runDecimalCases(t *testing.T, cases []decimalCase) {
 					if r.err != nil {
 						t.Fatalf("precision %d: eval: %v", prec, r.err)
 					}
-					if b, _ := json.Marshal(r.got); string(b) != tC.want {
+					b, err := json.Marshal(r.got)
+					if err != nil {
+						t.Fatalf("precision %d: marshal %#v: %v", prec, r.got, err)
+					}
+					if string(b) != tC.want {
 						t.Fatalf("precision %d: got %s (%T), want %s", prec, b, r.got, tC.want)
 					}
 				}

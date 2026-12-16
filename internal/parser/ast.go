@@ -35,6 +35,8 @@ type nodeExt struct {
 	els         *Node // nil if no else branch
 	base        *Node // a subscript's step (see StepBase)
 
+	unread uint64 // type="path": the steps whose values stay unread (see UnreadSteps)
+
 	rare *nodeRare
 }
 
@@ -81,6 +83,7 @@ const (
 	flagNoBinds                                  // transform whose pattern, update and delete bind no variable
 	flagTupleResult                              // block or path a % reaches into, which yields its tuples (see seekParent)
 	flagIndexLast                                // # bound after any @ on this node (parser only)
+	flagPlainNames                               // path of plain field names (see PlainNames)
 )
 
 // SortTerm is one term in a sort expression.

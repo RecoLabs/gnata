@@ -79,11 +79,11 @@ func makeFnSort(evalFn EvalFn) evaluator.EnvAwareBuiltin {
 		var fn any
 		switch len(args) {
 		case 0:
-			arrVal = focus
+			arrVal = env.ReadGoValue(focus)
 		case 1:
 			if evaluator.IsFunction(args[0]) {
 				// arg is a function → use focus as the array
-				arrVal = focus
+				arrVal = env.ReadGoValue(focus)
 				fn = args[0]
 			} else {
 				arrVal = args[0]

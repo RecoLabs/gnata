@@ -343,8 +343,8 @@ func TestDeepEqual(t *testing.T) {
 	}
 }
 
-// The transform operator copies its input, as $clone does, keeping Go values
-// and number precision, and never modifies the caller's data, even when the
+// The transform operator copies its input, as $clone does, keeping number
+// precision, and never modifies the caller's data, even when the
 // expression rebinds $clone to return its argument.
 func TestTransformCopiesInput(t *testing.T) {
 	const big = json.Number("123456789012345678901234.5")

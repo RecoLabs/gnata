@@ -30,9 +30,9 @@ func Eval(node *parser.Node, input any, env *Environment) (any, error) {
 		return evalVariable(node, input, env)
 	case parser.NodeName:
 		if node.KeepArray() {
-			return keepStepResult(evalBoundedName(node, input, env))
+			return keepStepResult(evalBoundedName(node, input, env, false))
 		}
-		return evalBoundedName(node, input, env)
+		return evalBoundedName(node, input, env, false)
 	case parser.NodeWildcard:
 		return evalWildcard(node, input, env)
 	case parser.NodeDescendant:
@@ -65,10 +65,33 @@ func Eval(node *parser.Node, input any, env *Environment) (any, error) {
 		// The step the parser resolved % to binds its slot's label to its
 		// input; a % no step resolved, as in a lambda, is undefined.
 		val, _ := env.Lookup(node.Slot().Label)
-		return val, nil
+		return env.readAll(val), nil
 	default:
 		return nil, fmt.Errorf("unknown node type: %s", node.Type)
 	}
+}
+
+// EvalResult is Eval for the expression of a whole evaluation, whose value
+// is handed to the caller and read by nothing else. The value a variable,
+// a field or a path names (see evalNamed), as the result or as a value of
+// the object the expression constructs, is therefore read only as readTop
+// reads it: what it holds goes back to the caller as it came.
+func EvalResult(node *parser.Node, input any, env *Environment) (any, error) {
+	if !env.readsGo() {
+		return Eval(node, input, env)
+	}
+	if node.Type == parser.NodeUnary && node.Value == "{" && node.Group() == nil {
+		if err := env.Err(); err != nil {
+			return nil, err
+		}
+		return evalObjectConstructor(node, input, env, readShape)
+	}
+	switch node.Type { //nolint:exhaustive // the nodes evalNamed reads less of
+	case parser.NodeVariable, parser.NodeWildcard, parser.NodeFunction, parser.NodeName, parser.NodePath,
+		parser.NodeBlock, parser.NodeCondition, parser.NodeBind:
+		return evalNamed(node, input, env, readShape)
+	}
+	return Eval(node, input, env)
 }
 
 // evalSortNode evaluates a sort outside a path. jsonata-js makes the sort
@@ -109,8 +132,7 @@ func keepStepResult(result any, err error) (any, error) {
 // evalDescendant evaluates the ** operator, enforcing the sequence guardrail
 // (if any) on the collected result.
 func evalDescendant(input any, env *Environment) (any, error) {
-	c := collector{env: env}
-	c.descendants(input)
+	c := collectDescendants(input, env)
 	if c.err != nil {
 		return nil, c.err
 	}

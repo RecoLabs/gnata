@@ -21,7 +21,8 @@ func fnKeys(args []any, _ any, env *evaluator.Environment) (any, error) {
 	case map[string]any:
 		keys = sortedKeyStrings(v)
 	default:
-		items, isArray := evaluator.AsArray(v)
+		// The keys of an array's objects: read what the array holds.
+		items, isArray := evaluator.AsArray(env.ReadGoValue(v))
 		if !isArray {
 			return evaluator.CreateSequence(), nil
 		}
@@ -333,6 +334,7 @@ func fnError(args []any, _ any) (any, error) {
 // ── $lookup ───────────────────────────────────────────────────────────────────
 
 func fnLookup(args []any, _ any, env *evaluator.Environment) (any, error) {
+	unread := env.TakeUnreadResult()
 	if len(args) < 2 {
 		return nil, &evaluator.JSONataError{Code: "D3006", Message: "$lookup: requires 2 arguments"}
 	}
@@ -343,10 +345,17 @@ func fnLookup(args []any, _ any, env *evaluator.Environment) (any, error) {
 	if !ok {
 		return nil, &evaluator.JSONataError{Code: "T0410", Message: fmt.Sprintf("$lookup: key must be a string, got %T", args[1])}
 	}
-	if arr, ok := evaluator.AsArray(args[0]); ok {
+	// $lookup reads its argument itself (see SignedBuiltin.ShapeArgs): all
+	// of an array, but of an object only the value found.
+	if _, ok := evaluator.AsArray(args[0]); ok {
+		arr, _ := evaluator.AsArray(env.ReadGoValue(args[0]))
 		return lookupArray(arr, key, env)
 	}
-	return fieldOrNull(args[0], key), nil
+	if unread {
+		// The caller reads the value found no further than its shape.
+		return env.ReadGoShape(fieldOrNull(args[0], key)), nil
+	}
+	return env.ReadGoValue(fieldOrNull(args[0], key)), nil
 }
 
 // maxLookupSize caps a $lookup result, as $append caps its own: one

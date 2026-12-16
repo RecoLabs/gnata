@@ -43,6 +43,18 @@ func hofItems(v any) []any {
 	return evaluator.NullItems(evaluator.AppendItems(v))
 }
 
+// hofUnread returns the items of arrVal, an array argument read only as far
+// as its own shape (see evaluator.SignedBuiltin.ShapeArgs), and how to call
+// fn with each. A lambda of an item and its index takes the items unread
+// (see evaluator.ApplyUnread), which unread reports; any other function
+// takes them read at every depth, as it would have before.
+func hofUnread(arrVal, fn any, evalFn EvalFn, env *evaluator.Environment) (arr []any, apply EvalFn, unread bool) {
+	if env.TakesUnread(fn, 2) {
+		return hofItems(arrVal), evaluator.ApplyUnread, true
+	}
+	return hofItems(env.ReadGoValue(arrVal)), evalFn, false
+}
+
 // fillHofArgs populates a pre-allocated argument buffer for a HOF callback.
 func fillHofArgs(buf []any, value, index any, arr []any) {
 	switch len(buf) {
@@ -69,7 +81,7 @@ func makeFnMap(evalFn EvalFn) evaluator.EnvAwareBuiltin {
 		case 0:
 			return nil, &evaluator.JSONataError{Code: "D3006", Message: "$map: requires at least 1 argument"}
 		case 1:
-			arrVal = focus
+			arrVal = env.ReadGoValue(focus)
 			fn = args[0]
 		default:
 			arrVal = args[0]
@@ -81,14 +93,17 @@ func makeFnMap(evalFn EvalFn) evaluator.EnvAwareBuiltin {
 			}
 			return nil, &evaluator.JSONataError{Code: "T0410", Message: "$map: array argument is undefined"}
 		}
-		arr := hofItems(arrVal)
+		arr, apply, unread := hofUnread(arrVal, fn, evalFn, env)
 
 		seq := evaluator.CreateSequence()
 		arrAny := slices.Clone(arr)
 		callArgs := make([]any, hofArity(fn, 1))
 		for i, item := range arr {
+			if unread {
+				item = evaluator.NilAsNull(env.ReadGoShape(item))
+			}
 			fillHofArgs(callArgs, item, float64(i), arrAny)
-			val, err := evalFn(fn, callArgs, env)
+			val, err := apply(fn, callArgs, env)
 			if err != nil {
 				return nil, err
 			}
@@ -107,13 +122,16 @@ func makeFnMap(evalFn EvalFn) evaluator.EnvAwareBuiltin {
 
 func makeFnFilter(evalFn EvalFn) evaluator.EnvAwareBuiltin {
 	return func(args []any, focus any, env *evaluator.Environment) (any, error) {
+		// The items kept are read at every depth unless the caller reads
+		// no further than their shape.
+		readKept := !env.TakeUnreadResult()
 		var arrVal any
 		var fn any
 		switch len(args) {
 		case 0:
 			return nil, &evaluator.JSONataError{Code: "D3006", Message: "$filter: requires at least 1 argument"}
 		case 1:
-			arrVal = focus
+			arrVal = env.ReadGoValue(focus)
 			fn = args[0]
 		default:
 			arrVal = args[0]
@@ -122,14 +140,17 @@ func makeFnFilter(evalFn EvalFn) evaluator.EnvAwareBuiltin {
 		if arrVal == nil {
 			return nil, nil
 		}
-		arr := hofItems(arrVal)
+		arr, apply, unread := hofUnread(arrVal, fn, evalFn, env)
 
 		seq := evaluator.CreateSequence()
 		arrAny := slices.Clone(arr)
 		callArgs := make([]any, hofArity(fn, 1))
 		for i, item := range arr {
+			if unread {
+				item = evaluator.NilAsNull(env.ReadGoShape(item))
+			}
 			fillHofArgs(callArgs, item, float64(i), arrAny)
-			val, err := evalFn(fn, callArgs, env)
+			val, err := apply(fn, callArgs, env)
 			if err != nil {
 				return nil, err
 			}
@@ -138,6 +159,9 @@ func makeFnFilter(evalFn EvalFn) evaluator.EnvAwareBuiltin {
 				return nil, err
 			}
 			if truthy {
+				if unread && readKept {
+					item = env.ReadGoValue(item)
+				}
 				seq.Values = append(seq.Values, item)
 				if err := env.CheckSequence(len(seq.Values)); err != nil {
 					return nil, err
@@ -156,7 +180,7 @@ func makeFnSingle(evalFn EvalFn) evaluator.EnvAwareBuiltin {
 			if focus == nil {
 				return nil, nil
 			}
-			arr := hofItems(focus)
+			arr := hofItems(env.ReadGoValue(focus))
 			if len(arr) == 1 {
 				return arr[0], nil
 			}
@@ -220,7 +244,7 @@ func makeFnReduce(evalFn EvalFn) evaluator.EnvAwareBuiltin {
 		case 0:
 			return nil, &evaluator.JSONataError{Code: "D3006", Message: "$reduce: requires at least 1 argument"}
 		case 1:
-			arrVal = focus
+			arrVal = env.ReadGoValue(focus)
 			fn = args[0]
 		default:
 			arrVal = args[0]

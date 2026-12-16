@@ -13,40 +13,24 @@ import (
 func evalBinary(node *parser.Node, input any, env *Environment) (any, error) { //nolint:gocyclo,funlen // dispatch
 	switch node.Value {
 	case "and":
-		left, err := Eval(node.Left, input, env)
-		if err != nil {
-			return nil, err
-		}
-		truthy, err := ToBooleanEnv(left, env)
+		truthy, err := evalTested(node.Left, input, env)
 		if err != nil {
 			return nil, err
 		}
 		if !truthy {
 			return false, nil
 		}
-		right, err := Eval(node.Right, input, env)
-		if err != nil {
-			return nil, err
-		}
-		return ToBooleanEnv(right, env)
+		return evalTested(node.Right, input, env)
 
 	case "or":
-		left, err := Eval(node.Left, input, env)
-		if err != nil {
-			return nil, err
-		}
-		truthy, err := ToBooleanEnv(left, env)
+		truthy, err := evalTested(node.Left, input, env)
 		if err != nil {
 			return nil, err
 		}
 		if truthy {
 			return true, nil
 		}
-		right, err := Eval(node.Right, input, env)
-		if err != nil {
-			return nil, err
-		}
-		return ToBooleanEnv(right, env)
+		return evalTested(node.Right, input, env)
 
 	case "?:":
 		// Elvis / default: return left if ToBoolean(left) is true, else right.
@@ -178,7 +162,7 @@ func evalBinary(node *parser.Node, input any, env *Environment) (any, error) { /
 // tail call (see markTailPosition).
 func evalDefaultLeft(node *parser.Node, input any, env *Environment) (left, result any, err error) {
 	if node.Thunk() && node.Left.Type == parser.NodeFunction {
-		result, err = evalFunctionSequence(node.Left, input, env)
+		result, err = evalFunctionSequence(node.Left, input, env, readWhole)
 		return CollapseAndKeep(result, false), result, err
 	}
 	left, err = Eval(node.Left, input, env)
@@ -194,7 +178,7 @@ func evalDefaultLeft(node *parser.Node, input any, env *Environment) (left, resu
 // q.(a[0]) over {"q":[[{"a":[1,2]},{"a":[3]}]]} is [1,3].
 func evalSubscript(node *parser.Node, input any, env *Environment) (any, error) {
 	if subscriptsName(node) && isContextArray(input, env) {
-		result, err := evalPathStep(node, input, env, true, false, true)
+		result, err := evalPathStep(node, input, env, true, false, true, false)
 		if err != nil {
 			return nil, err
 		}
@@ -254,7 +238,14 @@ func evalSubscriptValue(node *parser.Node, input any, env *Environment) (any, er
 // filter's selection a sequence, whose items the next stage, a sort or the
 // next path step take as they are; [] still keeps it an array.
 func evalSubscriptStage(node *parser.Node, input any, env *Environment) (any, error) {
-	result, _, err := subscriptStage(node, input, env)
+	result, _, err := subscriptStage(node, input, env, false)
+	return result, err
+}
+
+// evalSubscriptShape is evalSubscriptStage for a path step whose selection
+// the next step reads a field of (see subscriptStage).
+func evalSubscriptShape(node *parser.Node, input any, env *Environment) (any, error) {
+	result, _, err := subscriptStage(node, input, env, true)
 	return result, err
 }
 
@@ -262,7 +253,13 @@ func evalSubscriptStage(node *parser.Node, input any, env *Environment) (any, er
 // an undefined base as its one undefined item. jsonata-js filters an undefined
 // base as [undefined], so a predicate still runs once and its errors surface,
 // and the next stage filters it again if it was kept.
-func subscriptStage(node *parser.Node, input any, env *Environment) (result any, keptMissing bool, _ error) {
+//
+// The base a field or variable names is read only as readTop reads it, so
+// a filter reading one field of each item does not walk all of every item.
+// The items selected are then read at every depth (see readAll), unless
+// top is set: the path's next step, or the next stage, reads them the same
+// way.
+func subscriptStage(node *parser.Node, input any, env *Environment, top bool) (result any, keptMissing bool, _ error) {
 	// keepArray: [] applies to this subscript or to a node in its left chain,
 	// as through a sort step.
 	keepArray := node.KeepArray() || parser.ChainKeepsArray(node.Left)
@@ -282,7 +279,14 @@ func subscriptStage(node *parser.Node, input any, env *Environment) (result any,
 		}
 		return CollapseAndKeep(seq, keepArray), false, nil
 	}
-	items, missing, err := evalSubscriptLeft(node, input, env)
+	items, missing, shape, err := evalSubscriptLeft(node, input, env)
+	// selected reads what the stage selected from a base read by shape.
+	selected := func(v any) any {
+		if shape && !top {
+			return env.readAll(v)
+		}
+		return v
+	}
 	switch {
 	case err != nil:
 		return nil, false, err
@@ -293,7 +297,7 @@ func subscriptStage(node *parser.Node, input any, env *Environment) (result any,
 		return nil, false, nil
 	case node.Right.Type == parser.NodeNumber:
 		result, err = pickItem(node.Right, items, keepArray, env)
-		return result, false, err
+		return selected(result), false, err
 	}
 	filtered, err := filterByPredicate(node.Right, items, env)
 	if err == nil {
@@ -303,11 +307,11 @@ func subscriptStage(node *parser.Node, input any, env *Environment) (result any,
 	case err != nil:
 		return nil, false, err
 	case keepArray:
-		return CollapseAndKeep(filtered, true), false, nil
+		return selected(CollapseAndKeep(filtered, true)), false, nil
 	case len(filtered.Values) == 0:
 		return nil, false, nil
 	}
-	return filtered, false, nil
+	return selected(filtered), false, nil
 }
 
 // keepsMissing evaluates predicate against an undefined item, reporting
@@ -331,7 +335,7 @@ func pickItem(index *parser.Node, items []any, keepArray bool, env *Environment)
 	if err != nil || i < 0 || i >= len(items) {
 		return nil, err
 	}
-	item := items[i]
+	item := env.readTop(items[i])
 	if _, isArr := AsArray(item); isArr {
 		return settleRaw(item, keepArray), nil
 	}
@@ -358,7 +362,8 @@ func filterByPredicate(predicate *parser.Node, items []any, env *Environment) (*
 		if err := env.Err(); err != nil {
 			return nil, err
 		}
-		item = NilAsNull(item)
+		// The base may be read by shape only (see subscriptStage).
+		item = NilAsNull(env.readTop(item))
 		res, err := Eval(predicate, item, filterEnv)
 		if err != nil {
 			return nil, err
@@ -443,31 +448,36 @@ func contextFree(predicate *parser.Node) bool {
 
 // evalSubscriptLeft evaluates the left side of a subscript and normalizes
 // the result to a slice; missing reports that the stage filters an undefined
-// base rather than an empty one.
-func evalSubscriptLeft(node *parser.Node, input any, env *Environment) (items []any, missing bool, err error) {
+// base rather than an empty one, and shape that the items are read only as
+// readTop reads them.
+func evalSubscriptLeft(node *parser.Node, input any, env *Environment) (items []any, missing, shape bool, err error) {
 	var left any
 	missing = true
 	switch {
 	case node.Left.Type == parser.NodeFunction && node.PathStage():
 		// A [] keeps the call's one-item sequence before its stages run.
-		if left, err = evalFunctionSequence(node.Left, input, env); err == nil {
+		if left, err = evalFunctionSequence(node.Left, input, env, readWhole); err == nil {
 			left = CollapseAndKeep(left, parser.ChainKeepsArray(node))
 		}
 	case node.Left.Type == parser.NodeFunction:
-		left, err = evalFunctionSequence(node.Left, input, env)
+		left, err = evalFunctionSequence(node.Left, input, env, readWhole)
 	case isSubscript(node.Left):
-		left, missing, err = subscriptStage(node.Left, input, env)
+		left, missing, err = subscriptStage(node.Left, input, env, true)
+		shape = true
 	case node.Left.Type == parser.NodeSort && node.Left.Group() == nil:
 		left, err = evalSortStep(node.Left, input, env)
 	case node.Left.Type == parser.NodeName && !node.Left.KeepArray() && node.Left.Group() == nil:
 		// The field is looked up in the subscript's one context, an array
 		// context included, as jsonata-js evaluates a predicated step.
-		left, err = evalLookup(node.Left, input, env)
+		left, err = evalLookup(node.Left, input, env, true)
+		shape = true
+	case node.Left.Type == parser.NodeVariable && node.Left.Group() == nil:
+		left, shape = variableValue(node.Left, input, env, readShape), true
 	default:
 		left, err = Eval(node.Left, input, env)
 	}
 	if err != nil || left == nil {
-		return nil, missing, err
+		return nil, missing, shape, err
 	}
 	switch v := left.(type) {
 	case ConsArray:
@@ -479,7 +489,7 @@ func evalSubscriptLeft(node *parser.Node, input any, env *Environment) (items []
 		}
 	case *Sequence:
 		if len(v.Values) == 0 {
-			return nil, false, nil
+			return nil, false, shape, nil
 		}
 		items = v.Values
 	default:
@@ -488,7 +498,7 @@ func evalSubscriptLeft(node *parser.Node, input any, env *Environment) (items []
 			items = []any{left}
 		}
 	}
-	return items, false, nil
+	return items, false, shape, nil
 }
 
 // resolveIndices resolves every value of an index array with subscriptIndex.

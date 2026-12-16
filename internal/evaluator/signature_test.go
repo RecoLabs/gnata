@@ -212,10 +212,10 @@ func TestSignatureShortcutsAgreeWithMatching(t *testing.T) {
 			}
 		}
 		got, gotErr := compiled.Inject(args, focus)
-		want, wantErr := compiled.injectMatched(args, focus)
+		want, wantErr := compiled.injectMatched(args, focus, nil)
 		check("Inject", got, want, gotErr, wantErr)
 		got, gotErr = compiled.Validate(args, focus)
-		want, wantErr = compiled.validateMatched(args, focus)
+		want, wantErr = compiled.validateMatched(args, focus, nil)
 		check("Validate", got, want, gotErr, wantErr)
 	}
 	if compared < 10_000 {

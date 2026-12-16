@@ -379,14 +379,117 @@ func evalValue(node *parser.Node) (any, error) {
 }
 
 func evalVariable(node *parser.Node, input any, env *Environment) (any, error) {
+	return variableValue(node, input, env, readWhole), nil
+}
+
+// variableValue is evalVariable, reading a value the evaluation was given,
+// or one of an environment marked unread, as far as read says. Any other
+// variable is already in the evaluator's shapes.
+func variableValue(node *parser.Node, input any, env *Environment, read argRead) any {
 	if node.Value == "" {
-		return settleRaw(input, node.KeepArray()), nil
+		if read == readWhole {
+			input = env.readAll(input)
+		}
+		return settleRaw(input, node.KeepArray())
 	}
-	val, found := env.Lookup(node.Value)
-	if !found {
-		return nil, nil
+	val, given, found := env.lookupGiven(node.Value)
+	switch {
+	case !found:
+		return nil
+	case given && read == readShape:
+		val = env.readTop(val)
+	case given && read == readWhole:
+		val = env.readAll(val)
 	}
-	return settleRaw(val, node.KeepArray()), nil
+	return settleRaw(val, node.KeepArray())
+}
+
+// evalNamed evaluates node as Eval does, reading the value it names, when
+// it is a variable, a field or a path ending in a field, only as far as
+// read says. A block's last expression, the branch a condition takes and
+// the value a binding gives are read as far too.
+func evalNamed(node *parser.Node, input any, env *Environment, read argRead) (any, error) {
+	if read == readWhole || node == nil || node.Group() != nil || !env.readsGo() {
+		return Eval(node, input, env)
+	}
+	switch node.Type { //nolint:exhaustive // the nodes that name a value
+	case parser.NodeBlock, parser.NodeCondition, parser.NodeBind:
+		if err := env.Err(); err != nil {
+			return nil, err
+		}
+		switch node.Type { //nolint:exhaustive // the three above
+		case parser.NodeBlock:
+			return evalBlockRead(node, input, env, read)
+		case parser.NodeCondition:
+			return evalConditionRead(node, input, env, read)
+		}
+		val, _, err := evalShapedBind(node, input, env, read)
+		return val, err
+	case parser.NodeVariable:
+		return variableValue(node, input, env, read), nil
+	case parser.NodeWildcard:
+		return wildcardOf(env.readTop(input), env, true)
+	case parser.NodeFunction:
+		return evalFunctionRead(node, input, env, read)
+	case parser.NodeName:
+		if node.KeepArray() {
+			return keepStepResult(evalBoundedName(node, input, env, true))
+		}
+		result, err := evalBoundedName(node, input, env, true)
+		if read == readGiven && err == nil {
+			result = givenField(result, input, node, env)
+		}
+		return result, err
+	case parser.NodePath:
+		result, _, stop, ok := plainPath(node, input, env, read)
+		if ok {
+			return result, nil
+		}
+		if !pathHasTupleStep(node.Steps()) {
+			result, _, err := evalPathNamed(node, input, env, read, stop)
+			return result, err
+		}
+	}
+	return Eval(node, input, env)
+}
+
+// evalPathNamed is evalPathSimpleLast for a path that names a value read
+// as far as read says: a last field is the caller's own value where
+// givenField finds one.
+func evalPathNamed(
+	node *parser.Node, input any, env *Environment, read argRead, from pathStart,
+) (result, lastIn any, err error) {
+	result, lastIn, err = evalPathSimpleLast(node, input, env, read, from)
+	if last := node.Steps()[len(node.Steps())-1]; read == readGiven && err == nil &&
+		last.Type == parser.NodeName && !last.KeepArray() && !node.KeepSingletonArray() {
+		result = givenField(result, lastIn, last, env)
+	}
+	return result, lastIn, err
+}
+
+// givenField returns the value of field name of the one object ctx as the
+// caller gave it, when read, what the field step made of it, is a scalar
+// it was converted to: a time.Time read as a string, say, or a number of a
+// named type. A custom function takes such a value as it takes a variable,
+// and a scalar, unlike a map or an array, cannot be traced back to the
+// value it was made from. Any other field is returned as read.
+func givenField(read, ctx any, name *parser.Node, env *Environment) any {
+	// Reading a value of the caller's types makes the evaluation's
+	// GoOrigins, so without one read is the caller's own scalar.
+	if read == nil || read == Null || !isScalar(read) || name.Group() != nil || env.GoOrigins() == nil {
+		return read
+	}
+	ctx = CollapseSequences(ctx)
+	if !isCompound(ctx) {
+		ctx = env.readOther(ctx)
+	}
+	if !IsMap(ctx) {
+		return read
+	}
+	if given, ok := MapGet(ctx, name.Value); ok && !isScalar(given) {
+		return given
+	}
+	return read
 }
 
 // evalName's array-mapping semantics (flatten every level of an array
@@ -398,7 +501,7 @@ func evalVariable(node *parser.Node, input any, env *Environment) (any, error) {
 // sync: a change here needs the matching change there (internal array
 // types never occur in decoded input, so their handling is evaluator-only).
 func evalName(node *parser.Node, input any, env *Environment) (any, error) {
-	val, items := nameLookup(node.Value, input, false)
+	val, items := nameLookup(node.Value, input, false, env)
 	if items == nil {
 		return val, nil
 	}
@@ -412,12 +515,12 @@ func evalName(node *parser.Node, input any, env *Environment) (any, error) {
 // evalBoundedName evaluates a field lookup outside a path step, which
 // jsonata-js evaluates as a one-step path, against the sequence guardrail
 // (see evalNameStep). Over the root array, which jsonata-js wraps as one
-// context, the lookup builds a sequence.
-func evalBoundedName(node *parser.Node, input any, env *Environment) (any, error) {
+// context, the lookup builds a sequence. top is as in evalNameStep.
+func evalBoundedName(node *parser.Node, input any, env *Environment, top bool) (any, error) {
 	if items, ok := input.([]any); ok && isRootInput(items, env) {
-		return evalLookup(node, input, env)
+		return evalLookup(node, input, env, top)
 	}
-	result, err := evalNameStep(node, input, env, true)
+	result, err := evalNameStep(node, input, env, true, top)
 	return CollapseSequences(result), err
 }
 
@@ -426,23 +529,40 @@ func evalBoundedName(node *parser.Node, input any, env *Environment) (any, error
 // step's sequence counts against the limit, unless it is a lone context's
 // array passed through as is; a step that is not the last is bounded by
 // evalPathStep.
-func evalNameStep(node *parser.Node, input any, env *Environment, lastStep bool) (any, error) {
+//
+// The values found are read at every depth (see readAll), unless top is
+// set: the path's next step reads a field of each, so they are left as
+// readTop returns them.
+func evalNameStep(node *parser.Node, input any, env *Environment, lastStep, top bool) (any, error) {
 	items, isArr := input.([]any)
 	if !isArr {
-		return evalName(node, input, env)
+		result, err := evalName(node, input, env)
+		if top || err != nil {
+			return result, err
+		}
+		return env.readAll(result), nil
 	}
 	result, seqLen, err := nameOverContexts(node, items, lastStep, env)
-	if err != nil || !lastStep {
+	if err != nil {
 		return result, err
+	}
+	if !top {
+		result = env.readAll(result)
+	}
+	if !lastStep {
+		return result, nil
 	}
 	return result, env.CheckSequence(seqLen)
 }
 
 // evalLookup evaluates a field lookup of input as one value, as jsonata-js
 // looks up a field of an array context: the lookup builds a sequence,
-// bounded by WithSequence.
-func evalLookup(node *parser.Node, input any, env *Environment) (any, error) {
+// bounded by WithSequence. top is as in evalNameStep.
+func evalLookup(node *parser.Node, input any, env *Environment, top bool) (any, error) {
 	result, err := evalName(node, input, env)
+	if err == nil && !top {
+		result = env.readAll(result)
+	}
 	if err != nil || !env.sequenceLimited {
 		return result, err
 	}
@@ -466,7 +586,7 @@ func nameOverContexts(
 	var last any
 	lastIsSeq := false
 	for _, item := range items {
-		val, nested := nameLookup(node.Value, item, true)
+		val, nested := nameLookup(node.Value, item, true, env)
 		isSeq := false
 		if nested != nil {
 			inner, err := nameOverArray(node.Value, nested, env)
@@ -480,7 +600,7 @@ func nameOverContexts(
 		}
 		defined++
 		last, lastIsSeq = val, isSeq
-		frame.add(val)
+		frame.add(val, env)
 	}
 	if arr, isArr := last.([]any); isArr && !lastIsSeq && lastStep && defined == 1 {
 		return arr, 0, nil
@@ -502,31 +622,57 @@ func nameOverContexts(
 // nameLookup returns the value of field key in input, or input's items when
 // it is an array, which nameOverArray maps the lookup over. An item of an
 // array being mapped over keeps a field's internal array type for add to
-// flatten, and an empty result sequence there is no value.
-func nameLookup(key string, input any, item bool) (val any, items []any) {
+// flatten, and an empty result sequence there is no value. input and the
+// value found are read as readTop reads them, so the lookup sees an object,
+// an array or a scalar whatever Go value the caller gave.
+func nameLookup(key string, input any, item bool, env *Environment) (val any, items []any) {
 	switch v := CollapseSequences(input).(type) {
-	case *OrderedMap, map[string]any:
-		val, ok := MapGet(v, key)
-		switch {
-		case !ok:
+	case map[string]any:
+		// The object of decoded JSON, the context of most lookups.
+		val, ok := v[key]
+		if !ok {
 			return nil, nil
-		case !item:
+		}
+		if val = env.readTop(val); !item {
 			return fieldValue(val), nil
-		case val == nil:
-			return Null, nil
 		}
-		if raw, isRaw := val.(RawSequence); isRaw && len(raw) == 0 {
-			return nil, nil
+		return foundField(val, true), nil
+	case *OrderedMap:
+		if val, ok := v.Get(key); ok {
+			return foundField(env.readTop(val), item), nil
 		}
-		return val, nil
+		return nil, nil
 	case []any, ConsArray, KeptArray, RawSequence:
 		arr, _ := AsArray(v)
 		if arr == nil {
 			return nil, []any{}
 		}
 		return nil, arr
+	default:
+		// A scalar, or a Go value still to read.
+		if !env.readsGo() || isScalar(v) {
+			return nil, nil
+		}
+		if read := env.readOther(v); isCompound(read) {
+			return nameLookup(key, read, item, env)
+		}
 	}
 	return nil, nil
+}
+
+// foundField returns val, the value nameLookup found a field to hold, as
+// it returns it.
+func foundField(val any, item bool) any {
+	switch {
+	case !item:
+		return fieldValue(val)
+	case val == nil:
+		return Null
+	}
+	if raw, isRaw := val.(RawSequence); isRaw && len(raw) == 0 {
+		return nil
+	}
+	return val
 }
 
 // nameFrame is an array nameOverArray is mapping a field lookup over: its
@@ -548,11 +694,11 @@ func nameOverArray(key string, items []any, env *Environment) (nameFrame, error)
 	for frame.index < len(frame.items) {
 		item := frame.items[frame.index]
 		frame.index++
-		val, nested := nameLookup(key, item, true)
+		val, nested := nameLookup(key, item, true, env)
 		if nested != nil {
 			return nameOverNested(key, frame, nested, env)
 		}
-		frame.add(val)
+		frame.add(val, env)
 	}
 	return frame, nil
 }
@@ -607,11 +753,11 @@ func nameOverNested(key string, frame nameFrame, nested []any, env *Environment)
 		}
 		item := top.items[top.index]
 		top.index++
-		val, nested := nameLookup(key, item, true)
+		val, nested := nameLookup(key, item, true, env)
 		switch {
 		case nested == nil:
 			before := len(top.seq.Values)
-			top.add(val)
+			top.add(val, env)
 			if err := found.add(top, before); err != nil {
 				return nameFrame{}, err
 			}
@@ -681,8 +827,8 @@ func newNameFrame(items []any) nameFrame {
 
 // add adds the lookup's value for one item to the frame. Array results from
 // navigating through arrays are flattened, except a constructed array, as
-// jsonata-js evaluateStep does.
-func (f *nameFrame) add(val any) {
+// jsonata-js evaluateStep does, each item read as readTop reads it.
+func (f *nameFrame) add(val any, env *Environment) {
 	if val == nil {
 		return
 	}
@@ -690,7 +836,7 @@ func (f *nameFrame) add(val any) {
 	case []any, KeptArray, RawSequence:
 		inner, _ := AsArray(val)
 		for _, sv := range inner {
-			f.seq.Values = append(f.seq.Values, NilAsNull(sv))
+			f.seq.Values = append(f.seq.Values, NilAsNull(env.readTop(sv)))
 		}
 		return
 	}
@@ -722,32 +868,50 @@ func fieldValue(val any) any {
 
 // evalWildcard evaluates * against one context item (see wildcardItem).
 func evalWildcard(_ *parser.Node, input any, env *Environment) (any, error) {
-	c := collector{env: env}
-	c.wildcardItem(input)
+	return wildcardOf(env.readAll(input), env, false)
+}
+
+// wildcardOf is evalWildcard for an item already read: at every depth, or
+// with top as readTop reads it, the values it yields then read the same
+// way, for a next step or a function that reads no further into them.
+func wildcardOf(item any, env *Environment, top bool) (any, error) {
+	c := collector{env: env, top: top}
+	c.wildcardItem(item)
 	return c.wildcardResult()
 }
 
 // evalPathStepWildcard maps a * step over a sequence of context items. A root
 // path's first step sees the root array as one item, as jsonata-js wraps it.
-func evalPathStepWildcard(step *parser.Node, input any, env *Environment) (any, error) {
+func evalPathStepWildcard(step *parser.Node, input any, env *Environment, top bool) (any, error) {
+	if top {
+		input = env.readTop(input)
+	} else {
+		input = env.readAll(input)
+	}
 	items, ok := input.([]any)
 	if ok && step.RootContext() && isRootInput(items, env) {
-		return evalWildcard(step, input, env)
+		return wildcardOf(input, env, top)
 	}
 	if !ok || len(items) == 1 {
 		if ok {
 			input = items[0]
+			if top {
+				input = env.readTop(input)
+			}
 		}
-		return evalWildcard(step, input, env)
+		return wildcardOf(input, env, top)
 	}
 	// As jsonata-js evaluateStep does, a lone item result that is a plain
 	// array (see collector.wildcardResult) is returned as is; otherwise the
 	// item results are flattened into one sequence.
-	c := collector{env: env}
+	c := collector{env: env, top: top}
 	defined, lonePlain := 0, false
 	for _, item := range items {
 		start := len(c.values)
 		c.fromArray = false
+		if top {
+			item = env.readTop(item)
+		}
 		c.wildcardItem(item)
 		if c.err != nil {
 			return nil, c.err
@@ -795,7 +959,25 @@ type collector struct {
 	values    []any
 	visits    int
 	fromArray bool // some value came from flattening an array member
+	top       bool // the item and the values collected are read as readTop reads them (see wildcardOf)
+	strict    bool // descendants stops at a value that is not of the evaluator's shapes, setting foreign
+	foreign   bool
 	err       error
+}
+
+// collectDescendants returns a collector holding input and every value
+// nested in it (see descendants), read at every depth. The search visits
+// every value anyway, so in an evaluation of Go values it looks for one to
+// convert as it goes, and only when it meets one is input read at every
+// depth first and searched again.
+func collectDescendants(input any, env *Environment) collector {
+	c := collector{env: env, strict: env.readsGo()}
+	c.descendants(input)
+	if c.foreign {
+		c = collector{env: env}
+		c.descendants(env.readAll(input))
+	}
+	return c
 }
 
 // cancelCheckInterval is how many visited values pass between cancellation
@@ -844,6 +1026,9 @@ func (c *collector) wildcardItem(item any) {
 // wildcardValue collects one value * yields. An array value is flattened
 // and appended as jsonata-js's $append does, which counts the whole result.
 func (c *collector) wildcardValue(val any) {
+	if c.top {
+		val = c.env.readTop(val)
+	}
 	c.flatten(val)
 	if _, isArr := AsArray(val); isArr && c.err == nil {
 		c.err = c.env.CheckSequence(len(c.values))
@@ -930,6 +1115,10 @@ func (c *collector) descendants(v any) {
 			}
 			stack = append(stack, frame{children: arr, self: arr})
 			continue
+		}
+		if c.strict && !isScalar(v) && !IsMap(v) {
+			c.foreign = true
+			return
 		}
 		c.add(v)
 		if c.err == nil && IsMap(v) {
