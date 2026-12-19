@@ -826,6 +826,26 @@ func (e *Expression) ReferencedPaths() (paths [][]string, complete bool) {
 	return parser.ReferencedPaths(e.ast, readsContextIn(builtinEnv))
 }
 
+// CalledFunctions returns the names, without the $, of the functions the
+// expression calls in any branch, each once in the order first seen: $f(...),
+// a partial application $f(?, ...), and a function applied with ~> ($f or
+// $f(...)). Builtins are included; use IsBuiltin to tell them apart. A name
+// the expression binds itself (with :=, as a lambda parameter or with @ or #)
+// is left out, wherever it is bound. A function passed as a value, such as
+// $f in $map(a, $f), is not a call and isn't listed. It lets a caller check,
+// before evaluating, that every function the expression needs will be in
+// scope: gnata resolves custom functions only at evaluation time. This is a
+// static analysis, not a security boundary.
+func (e *Expression) CalledFunctions() []string {
+	return parser.CalledFunctions(e.ast)
+}
+
+// IsBuiltin reports whether name, without the $, is a JSONata builtin.
+func IsBuiltin(name string) bool {
+	_, ok := builtinEnv.Lookup(name)
+	return ok
+}
+
 // ReferencedPathsIn is ReferencedPaths for evaluation with env, whose
 // custom functions are given their context; a nil env is the builtins, as
 // in EvalWithCustomEnvironmentAndVars. Custom functions passed some other
