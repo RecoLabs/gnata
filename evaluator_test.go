@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/recolabs/gnata"
+	"github.com/recolabs/gnata/internal/decimal"
 )
 
 func evalExpr(t *testing.T, expr string, data any) any {
@@ -762,6 +763,9 @@ func TestStringRawNumbers(t *testing.T) {
 		t.Run(tC.desc, func(t *testing.T) {
 			var opts []gnata.Option
 			if tC.decimal {
+				if !decimal.Enabled {
+					t.Skip("built without decimal arithmetic")
+				}
 				opts = append(opts, gnata.WithDecimalPrecision(30))
 			}
 			e, err := gnata.Compile(tC.expr, opts...)
@@ -849,7 +853,10 @@ func runDecimalCases(t *testing.T, cases []decimalCase) {
 			if err := json.Unmarshal([]byte(payload), &mapData); err != nil {
 				t.Fatalf("decode map: %v", err)
 			}
-			precs := []int{78}
+			var precs []int
+			if decimal.Enabled {
+				precs = append(precs, 78)
+			}
 			if tC.sameInFloat64 {
 				precs = append(precs, 0)
 			}
@@ -903,8 +910,9 @@ func TestWithDecimalPrecisionRange(t *testing.T) {
 	}
 	for _, tC := range tests {
 		_, err := gnata.Compile("1", gnata.WithDecimalPrecision(tC.digits))
-		if (err != nil) != tC.wantErr {
-			t.Fatalf("precision %d: err = %v, wantErr %v", tC.digits, err, tC.wantErr)
+		wantErr := tC.wantErr || (!decimal.Enabled && tC.digits != 0)
+		if (err != nil) != wantErr {
+			t.Fatalf("precision %d: err = %v, wantErr %v", tC.digits, err, wantErr)
 		}
 	}
 }

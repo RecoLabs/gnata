@@ -59,22 +59,21 @@ var builtinFuncs = []struct {
 // decimalFuncs lists numeric builtins with a decimal variant used under WithDecimalPrecision.
 var decimalFuncs = []struct {
 	name string
-	fn   func([]any, any) (any, error)
-	dec  decimalFn
+	fn   evaluator.EnvAwareBuiltin
 }{
-	{"number", fnNumber, decNumber},
-	{"abs", fnAbs, decAbs},
-	{"floor", fnFloor, decFloor},
-	{"ceil", fnCeil, decCeil},
-	{"round", fnRound, decRound},
-	{"sum", fnSum, decSum},
-	{"max", fnMax, decMax},
-	{"min", fnMin, decMin},
-	{"average", fnAverage, decAverage},
-	{"formatNumber", fnFormatNumber, decFormatNumber},
-	{"formatBase", fnFormatBase, decFormatBase},
-	{"power", fnPower, decPower},
-	{"sqrt", fnSqrt, decSqrt},
+	{"number", withDecimal(fnNumber, decNumber)},
+	{"abs", withDecimal(fnAbs, decAbs)},
+	{"floor", withDecimal(fnFloor, decFloor)},
+	{"ceil", withDecimal(fnCeil, decCeil)},
+	{"round", withDecimal(fnRound, decRound)},
+	{"sum", withDecimal(fnSum, decSum)},
+	{"max", withDecimal(fnMax, decMax)},
+	{"min", withDecimal(fnMin, decMin)},
+	{"average", withDecimal(fnAverage, decAverage)},
+	{"formatNumber", withDecimal(fnFormatNumber, decFormatNumber)},
+	{"formatBase", withDecimal(fnFormatBase, decFormatBase)},
+	{"power", withDecimal(fnPower, decPower)},
+	{"sqrt", withDecimal(fnSqrt, decSqrt)},
 }
 
 // jsSpec is how jsonata-js declares a builtin, as bound in
@@ -205,7 +204,7 @@ func RegisterAll(env *evaluator.Environment, evalFn EvalFn) {
 		bindPlain(env, b.name, b.fn)
 	}
 	for _, b := range decimalFuncs {
-		bind(env, b.name, withDecimal(b.fn, b.dec))
+		bind(env, b.name, b.fn)
 	}
 	bind(env, "distinct", fnDistinct)
 	bind(env, "string", fnString)

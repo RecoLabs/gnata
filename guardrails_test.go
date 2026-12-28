@@ -225,28 +225,34 @@ func TestWithTimeout(t *testing.T) {
 
 // TestWithTimeout_SlowCallsBoundOverrun checks that the deadline is enforced
 // at function-call granularity: with a slow custom function evaluated many
-// times, evaluation must stop within a few calls of the deadline, not after
-// the 128-node polling interval.
+// times, evaluation must stop at the first call past the deadline, not after
+// the 128-node polling interval. It counts calls rather than time, since on a
+// single-threaded host such as js/wasm a garbage collection left over from
+// earlier tests can take longer than the whole evaluation.
 func TestWithTimeout_SlowCallsBoundOverrun(t *testing.T) {
-	const callCost = 5 * time.Millisecond
+	const (
+		callCost = 5 * time.Millisecond
+		timeout  = 20 * time.Millisecond
+	)
+	calls := 0
 	env := gnata.NewCustomEnv(map[string]gnata.CustomFunc{
 		"slow": func(args []any, _ any) (any, error) {
+			calls++
 			time.Sleep(callCost)
 			return args[0], nil
 		},
 	})
-	e, err := gnata.Compile("$map([1..1000], function($v) { $slow($v) })", gnata.WithTimeout(20*time.Millisecond))
+	e, err := gnata.Compile("$map([1..1000], function($v) { $slow($v) })", gnata.WithTimeout(timeout))
 	if err != nil {
 		t.Fatalf("compile: %v", err)
 	}
-	start := time.Now()
 	_, err = e.EvalWithCustomFuncs(context.Background(), nil, env)
-	elapsed := time.Since(start)
 	if err == nil || !strings.Contains(err.Error(), "D1012") {
 		t.Fatalf("expected D1012, got %v", err)
 	}
-	if limit := 20*time.Millisecond + 10*callCost; elapsed > limit {
-		t.Fatalf("evaluation ran %v past start, want at most %v (deadline overrun not bounded per call)", elapsed, limit)
+	// Each call sleeps for at least callCost, so the deadline has passed after this many.
+	if limit := int(timeout / callCost); calls > limit {
+		t.Fatalf("%d calls ran, want at most %d (deadline overrun not bounded per call)", calls, limit)
 	}
 }
 

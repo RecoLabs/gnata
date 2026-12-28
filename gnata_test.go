@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/recolabs/gnata"
+	"github.com/recolabs/gnata/internal/decimal"
 )
 
 func TestCompile(t *testing.T) {
@@ -376,6 +377,9 @@ func TestTransformCopiesInput(t *testing.T) {
 	}
 	for _, tC := range testCases {
 		t.Run(tC.desc, func(t *testing.T) {
+			if tC.opts != nil && !decimal.Enabled {
+				t.Skip("built without decimal arithmetic")
+			}
 			expr, err := gnata.Compile(tC.expr, tC.opts...)
 			if err != nil {
 				t.Fatal(err)
