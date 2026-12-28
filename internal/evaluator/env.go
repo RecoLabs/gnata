@@ -7,6 +7,7 @@ import (
 	"math"
 	"time"
 
+	"github.com/recolabs/gnata/internal/decimal"
 	"github.com/recolabs/gnata/internal/parser"
 )
 
@@ -455,6 +456,9 @@ func (e *Environment) SetDecimalPrecision(digits int) {
 
 // DecimalPrecision returns the decimal precision in significant digits, or 0 when disabled.
 func (e *Environment) DecimalPrecision() int {
+	if !decimal.Enabled {
+		return 0
+	}
 	return int(e.decimalPrecision)
 }
 

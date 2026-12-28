@@ -20,6 +20,8 @@ jobs:
           go tool cover -func=coverage.out
           total=$(go tool cover -func=coverage.out | awk '/^total:/{gsub(/%/,"",$NF); print $NF}')
           awk -v t="$total" 'BEGIN { if (t+0 < 80) { printf "coverage %.1f%% is below 80%%\n", t; exit 1 } }'
+      - name: Test without decimal arithmetic
+        run: go test -count=1 -tags gnata_nodecimal ./...
   test-wasm:
     runs-on: ubuntu-latest
     timeout-minutes: 15

@@ -12,6 +12,7 @@ package gnata
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -120,6 +121,8 @@ func WithSequence(n int) Option {
 // EvalBytes, EvalMap or a StreamEvaluator, or decode with
 // json.Decoder.UseNumber for Eval.
 // Magnitudes are limited to the range of float64, with the same errors.
+// A build with the gnata_nodecimal tag leaves decimal arithmetic out of the
+// binary, and Compile then returns an error for any digits but 0.
 // Exponentiation with a fractional power is the costliest operation, about a
 // millisecond at 100 digits.
 func WithDecimalPrecision(digits int) Option {
@@ -139,6 +142,9 @@ func Compile(expr string, opts ...Option) (*Expression, error) {
 		o = &compileOptions{}
 		for _, opt := range opts {
 			opt(o)
+		}
+		if !decimal.Enabled && o.decimalPrecision != 0 {
+			return nil, errors.New("gnata: WithDecimalPrecision is not available in a build with the gnata_nodecimal tag")
 		}
 		if o.decimalPrecision != 0 && (o.decimalPrecision < decimal.MinPrecision || o.decimalPrecision > decimal.MaxPrecision) {
 			return nil, fmt.Errorf("gnata: WithDecimalPrecision %d must be between %d and %d digits",

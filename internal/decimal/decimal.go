@@ -1,3 +1,5 @@
+//go:build !gnata_nodecimal
+
 // Package decimal implements the decimal floating-point arithmetic used by
 // WithDecimalPrecision on top of the General Decimal Arithmetic implementation
 // in internal/third_party/apd, with the context precision set by the caller
@@ -27,6 +29,9 @@ import (
 
 	"github.com/recolabs/gnata/internal/third_party/apd"
 )
+
+// Enabled is false in a build with the gnata_nodecimal tag (disabled.go).
+const Enabled = true
 
 // MinPrecision and MaxPrecision bound the significant digits accepted by
 // WithDecimalPrecision. 17 digits hold every float64 exactly, so converting

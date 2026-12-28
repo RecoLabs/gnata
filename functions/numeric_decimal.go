@@ -27,6 +27,9 @@ type decimalFn func(args []any, focus any, prec int) (result any, ok bool, err e
 
 // withDecimal runs dec when decimal precision is enabled, otherwise fn.
 func withDecimal(fn func([]any, any) (any, error), dec decimalFn) evaluator.EnvAwareBuiltin {
+	if !decimal.Enabled {
+		return func(args []any, focus any, _ *evaluator.Environment) (any, error) { return fn(args, focus) }
+	}
 	return func(args []any, focus any, env *evaluator.Environment) (any, error) {
 		if prec := env.DecimalPrecision(); prec > 0 {
 			if res, ok, err := dec(args, focus, prec); ok || err != nil {

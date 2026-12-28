@@ -395,7 +395,7 @@ expr, err := gnata.Compile(`$sum(items.amount) = total`,
 
 Input numbers keep more digits than float64 holds only if gnata sees their text: pass raw JSON to `EvalBytes`, `EvalMap` or a `StreamEvaluator`, or decode with `json.Decoder.UseNumber()` before calling `Eval`. Magnitudes stay within the float64 range, with the same out-of-range errors.
 
-The arithmetic comes from a copy of [cockroachdb/apd](https://github.com/cockroachdb/apd) in `internal/third_party/apd`, an implementation of the General Decimal Arithmetic specification. A fractional power is the costliest operation, about a millisecond at 100 digits. The decimal support adds about 140 KB (11%) to a TinyGo WebAssembly build, whether or not it is enabled.
+The arithmetic comes from a copy of [cockroachdb/apd](https://github.com/cockroachdb/apd) in `internal/third_party/apd`, an implementation of the General Decimal Arithmetic specification. A fractional power is the costliest operation, about a millisecond at 100 digits. The decimal support adds about 140 KB (11%) to a TinyGo WebAssembly build, whether or not it is enabled. If you never use it, build with `-tags gnata_nodecimal` to leave it out; `Compile` then returns an error when `WithDecimalPrecision` is given anything but `0`.
 
 These still use float64:
 

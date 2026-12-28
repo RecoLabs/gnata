@@ -1,3 +1,5 @@
+//go:build !gnata_nodecimal
+
 package decimal_test
 
 import (

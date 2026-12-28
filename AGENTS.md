@@ -15,6 +15,9 @@ golangci-lint run
 # Run all tests (1,273 JSON test cases from official jsonata-js suite + unit tests)
 go test ./...
 
+# Run the tests without decimal arithmetic
+go test -tags gnata_nodecimal ./...
+
 # Run a single test
 go test -run TestName
 
@@ -74,7 +77,7 @@ Dispatch-map of `funcFastHandlers` maps each `FuncFastKind` to a standalone hand
 
 ### Decimal Precision (internal/decimal/)
 
-Opt-in via `WithDecimalPrecision(digits)`, read with `env.DecimalPrecision()` (0 = off). Operators, comparisons, structural equality (`DeepEqualPrec`), numeric builtins, `$distinct`, `$string`, `$formatNumber` and `$formatBase` compute in `decimal.Decimal`, a thin layer over the copy of cockroachdb/apd in `internal/third_party/apd` (keep that copy unmodified so upstream fixes can be re-applied; its tests include the General Decimal Arithmetic test cases). Values stay `float64 | json.Number`; anything out of range returns `ok=false` so the unchanged float64 path runs. Fast paths that compare or compute numbers in float64 are dropped at compile time by `fastPathResult.DecimalSafe`; every new `FuncFastKind` must be classified in `decimalSafeFuncKinds` (a test enforces it).
+Opt-in via `WithDecimalPrecision(digits)`, read with `env.DecimalPrecision()` (0 = off). Operators, comparisons, structural equality (`DeepEqualPrec`), numeric builtins, `$distinct`, `$string`, `$formatNumber` and `$formatBase` compute in `decimal.Decimal`, a thin layer over the copy of cockroachdb/apd in `internal/third_party/apd` (keep that copy unmodified so upstream fixes can be re-applied; its tests include the General Decimal Arithmetic test cases). Values stay `float64 | json.Number`; anything out of range returns `ok=false` so the unchanged float64 path runs. Fast paths that compare or compute numbers in float64 are dropped at compile time by `fastPathResult.DecimalSafe`; every new `FuncFastKind` must be classified in `decimalSafeFuncKinds` (a test enforces it). The `gnata_nodecimal` build tag leaves all of it out, apd included: `decimal.Enabled` is false, `env.DecimalPrecision()` is always 0, and `internal/decimal/disabled.go` stubs the package. A function or method other packages use from `decimal.go` needs a stub there.
 
 ### Key Types
 
